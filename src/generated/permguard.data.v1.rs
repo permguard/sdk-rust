@@ -70,8 +70,10 @@ pub struct Evaluation {
     pub action: ::core::option::Option<Action>,
     #[prost(message, optional, tag = "4")]
     pub context: ::core::option::Option<::prost_types::Struct>,
-    #[prost(string, tag = "6")]
-    pub request_id: ::prost::alloc::string::String,
+    /// Present means present: an empty one is refused as over HTTP, and an absent one names no
+    /// evaluation (BUG-0217). `optional` keeps the two apart on the wire.
+    #[prost(string, optional, tag = "6")]
+    pub request_id: ::core::option::Option<::prost::alloc::string::String>,
     /// Present — even with no entries — this replaces the request's defaults
     /// whole, exactly as `subject` and `context` do. Never merged key by key.
     /// Absent, the evaluation inherits them.
@@ -87,9 +89,11 @@ pub struct EvaluateRequest {
     pub zone: ::prost::alloc::string::String,
     #[prost(string, tag = "2")]
     pub ledger: ::prost::alloc::string::String,
-    /// Which of the ledger's profiles. `default` when empty.
-    #[prost(string, tag = "3")]
-    pub profile: ::prost::alloc::string::String,
+    /// Which of the ledger's profiles. `default` when absent. A stated profile
+    /// names one, even when empty: an empty one is refused `profile_unknown`,
+    /// naming the ledger's profiles, as over HTTP (BUG-0012).
+    #[prost(string, optional, tag = "3")]
+    pub profile: ::core::option::Option<::prost::alloc::string::String>,
     /// The defaults every evaluation inherits.
     #[prost(message, optional, tag = "4")]
     pub subject: ::core::option::Option<Entity>,
@@ -123,10 +127,11 @@ pub struct EvaluateRequest {
         PartitionInput,
     >,
     /// Asks for a signed response: base64url without padding, 16 to 64 bytes.
-    /// Empty asks for none. A plane that cannot sign refuses rather than answer
+    /// Absent asks for none; present and empty is refused, as over REST
+    /// (DEC-0019, BUG-0209). A plane that cannot sign refuses rather than answer
     /// unsigned.
-    #[prost(string, tag = "14")]
-    pub request_nonce: ::prost::alloc::string::String,
+    #[prost(string, optional, tag = "14")]
+    pub request_nonce: ::core::option::Option<::prost::alloc::string::String>,
 }
 /// The two audiences of one reason.
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]

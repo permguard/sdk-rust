@@ -83,6 +83,16 @@ async fn against_a_real_data_plane() {
             "unauthenticated",
             "{name}: a nonce without a credential"
         );
+        // An empty nonce is a nonce too, on both transports: the plane refuses it as it refuses
+        // any, never answering it unsigned (BUG-0355).
+        let mut empty = ask("alice");
+        empty.request_nonce = Some(String::new());
+        let error = client.evaluate(&empty).await.unwrap_err();
+        assert_eq!(
+            refusal_code(error),
+            "unauthenticated",
+            "{name}: an empty nonce without a credential"
+        );
 
         let configuration = client.get_configuration().await.unwrap();
         assert!(

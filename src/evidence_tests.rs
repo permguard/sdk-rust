@@ -5,7 +5,49 @@ use std::collections::HashMap;
 
 use crate::mapper::{configuration_from_proto, request_to_proto, response_from_proto};
 use crate::proto;
-use crate::{Configuration, EvaluateRequest, EvaluateResponse};
+use crate::{Configuration, EvaluateRequest, EvaluateResponse, Evaluation};
+
+/// BUG-0355: an empty nonce, profile or evaluation request id is sent as it is on both
+/// transports, so the plane refuses it over gRPC as over HTTP rather than take it for none and
+/// answer unsigned.
+#[test]
+fn an_empty_nonce_profile_and_request_id_are_sent_on_both_transports() {
+    use prost::Message;
+    let mut request = EvaluateRequest::new("z", "l");
+    request.profile = Some(String::new());
+    request.request_nonce = Some(String::new());
+    request.evaluations = vec![Evaluation {
+        request_id: Some(String::new()),
+        ..Evaluation::default()
+    }];
+    // As the plane decodes it.
+    let wire = proto::EvaluateRequest::decode(
+        request_to_proto(&request)
+            .unwrap()
+            .encode_to_vec()
+            .as_slice(),
+    )
+    .unwrap();
+    assert_eq!(wire.request_nonce.as_deref(), Some(""));
+    assert_eq!(wire.profile.as_deref(), Some(""));
+    assert_eq!(wire.evaluations[0].request_id.as_deref(), Some(""));
+    let encoded = serde_json::to_value(&request).unwrap();
+    assert_eq!(encoded["request_nonce"], "");
+    assert_eq!(encoded["profile"], "");
+    assert_eq!(encoded["evaluations"][0]["request_id"], "");
+
+    let mut absent = EvaluateRequest::new("z", "l");
+    absent.evaluations = vec![Evaluation::default()];
+    let wire = request_to_proto(&absent).unwrap();
+    assert_eq!(
+        (
+            wire.request_nonce,
+            wire.profile,
+            wire.evaluations[0].request_id.clone()
+        ),
+        (None, None, None)
+    );
+}
 
 /// BUG-0274: a request asks for a signed response with its nonce, and the answer's attestation
 /// and decision evidence reach the caller over both transports.
@@ -14,7 +56,10 @@ fn the_nonce_the_attestation_and_the_evidence_travel_on_both_transports() {
     let mut request = EvaluateRequest::new("z", "l");
     request.request_nonce = Some("bm9uY2Utb2Ytc2l4dGVlbg".to_owned());
     let mapped = request_to_proto(&request).unwrap();
-    assert_eq!(mapped.request_nonce, "bm9uY2Utb2Ytc2l4dGVlbg");
+    assert_eq!(
+        mapped.request_nonce.as_deref(),
+        Some("bm9uY2Utb2Ytc2l4dGVlbg")
+    );
     let encoded = serde_json::to_value(&request).unwrap();
     assert_eq!(encoded["request_nonce"], "bm9uY2Utb2Ytc2l4dGVlbg");
     let plain = serde_json::to_value(EvaluateRequest::new("z", "l")).unwrap();
