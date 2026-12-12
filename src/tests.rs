@@ -532,3 +532,73 @@ async fn a_timeout_and_an_unreachable_plane_are_the_same_refusal_on_both_transpo
     }
     drop(silent);
 }
+
+/// A loopback listener that hands every connection it accepts to `serve`, for the rest of the test.
+fn misbehaving(serve: fn(std::net::TcpStream)) -> u16 {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        for connection in listener.incoming().flatten() {
+            std::thread::spawn(move || serve(connection));
+        }
+    });
+    port
+}
+
+/// Reads what the client sends first, answers `answer` and closes.
+fn answer_and_close(mut connection: std::net::TcpStream, answer: &[u8]) {
+    use std::io::{Read, Write};
+    let _ = connection.set_read_timeout(Some(std::time::Duration::from_secs(5)));
+    let _ = connection.read(&mut [0; 4096]);
+    let _ = connection.write_all(answer);
+}
+
+#[tokio::test]
+async fn a_peer_that_closes_or_speaks_no_tls_is_the_same_refusal_on_both_transports() {
+    // BUG-0284: a peer that accepts and closes, cuts its answer short, or speaks plaintext to a
+    // TLS call never answers: the same refusal as a data plane that cannot be reached, on both
+    // transports.
+    let closing = misbehaving(drop);
+    let plaintext = misbehaving(|connection| {
+        answer_and_close(
+            connection,
+            b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+        );
+    });
+    let cut = misbehaving(|connection| {
+        answer_and_close(
+            connection,
+            b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 100\r\n\r\n{\"deci",
+        );
+    });
+    for endpoint in [
+        format!("http://127.0.0.1:{closing}"),
+        format!("grpc://127.0.0.1:{closing}"),
+        format!("https://127.0.0.1:{plaintext}"),
+        format!("grpcs://127.0.0.1:{plaintext}"),
+        format!("http://127.0.0.1:{cut}"),
+    ] {
+        let client = Client::with_options(
+            endpoint.clone(),
+            ClientOptions::default().with_timeout(std::time::Duration::from_secs(5)),
+        )
+        .unwrap();
+        let error = client.evaluate(&sample_request()).await.unwrap_err();
+        let Error::Refusal(refusal) = error else {
+            panic!("{endpoint}: not a refusal: {error:?}");
+        };
+        assert_eq!(
+            (
+                endpoint.as_str(),
+                refusal.error_class.as_str(),
+                refusal.code.as_str()
+            ),
+            (
+                endpoint.as_str(),
+                crate::Refusal::UNAVAILABLE,
+                crate::Refusal::UNREACHABLE
+            ),
+            "{refusal:?}"
+        );
+    }
+}

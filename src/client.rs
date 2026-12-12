@@ -363,14 +363,17 @@ fn http_failure(error: reqwest::Error) -> Error {
         )
         .into();
     }
-    if error.is_connect() {
-        return Refusal::client_failure(
-            Refusal::UNREACHABLE,
-            format!("the data plane could not be reached: {error}"),
-        )
-        .into();
+    // A request that could not be built, or a redirect the plane never sends, is not the plane
+    // unreached. Anything else is an answer it never gave: a refused, reset or closed connection,
+    // an answer cut short, a name that does not resolve, a TLS handshake that fails.
+    if error.is_builder() || error.is_redirect() {
+        return Error::Http(error);
     }
-    Error::Http(error)
+    Refusal::client_failure(
+        Refusal::UNREACHABLE,
+        format!("the data plane could not be reached: {error}"),
+    )
+    .into()
 }
 
 fn refusal_from_grpc(status: tonic::Status) -> Error {
@@ -384,9 +387,13 @@ fn refusal_from_grpc(status: tonic::Status) -> Error {
         let timed_out = status.code() == tonic::Code::DeadlineExceeded
             || (status.code() == tonic::Code::Cancelled
                 && status.message() == tonic::TimeoutExpired(()).to_string());
+        // tonic reports a connection the peer closed as `Cancelled`, and other failures of its
+        // own transport under other codes: the source says it was the transport.
+        let transport_failed = std::error::Error::source(&status)
+            .is_some_and(|source| source.is::<tonic::transport::Error>());
         let code = if timed_out {
             Some(Refusal::TIMEOUT)
-        } else if status.code() == tonic::Code::Unavailable {
+        } else if status.code() == tonic::Code::Unavailable || transport_failed {
             Some(Refusal::UNREACHABLE)
         } else {
             None
