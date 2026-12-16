@@ -4,7 +4,8 @@
 #
 # Checks that this SDK's copies of Permguard's contracts are those of the commit or release
 # PERMGUARD_CONTRACT names: `proto/pdp.proto`, byte for byte once the language's own `option` lines
-# are left out, and the shared vectors under `tests/vectors/`, byte for byte (BUG-0077).
+# are left out, the shared vectors under `tests/vectors/` and the registry of stable codes,
+# `tests/contracts/codes.json`, byte for byte (BUG-0077).
 # Usage: scripts/check-contract.sh
 set -euo pipefail
 
@@ -26,4 +27,9 @@ for vectors in identifiers.json selectors.json; do
     exit 1
   fi
 done
-echo "proto/pdp.proto and tests/vectors are the contracts of Permguard ${ref}"
+curl -fsSL "$base/codes.json" -o "$pinned"
+if ! diff -u "$pinned" "$root/tests/contracts/codes.json"; then
+  echo "tests/contracts/codes.json is not the one of Permguard ${ref}: copy it again" >&2
+  exit 1
+fi
+echo "proto/pdp.proto, tests/vectors and tests/contracts are the contracts of Permguard ${ref}"

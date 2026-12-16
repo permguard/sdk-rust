@@ -91,7 +91,9 @@ impl Roots {
         let mut builder = reqwest::Client::builder()
             .use_rustls_tls()
             .timeout(timeout)
-            .redirect(reqwest::redirect::Policy::none());
+            .redirect(reqwest::redirect::Policy::none())
+            // The client connects to each Plane itself: no proxy of the environment.
+            .no_proxy();
         if !self.pem.is_empty() {
             builder = builder.tls_built_in_root_certs(false);
             for certificate in self.certificates()? {
@@ -173,7 +175,7 @@ impl Expected {
             .clone()?;
         Some(
             Refusal {
-                error_class: "conflict".to_owned(),
+                error_class: Refusal::CONFLICT.to_owned(),
                 ..Refusal::validation(Refusal::IDENTITY_MISMATCH, refused)
             }
             .into(),

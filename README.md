@@ -174,26 +174,29 @@ An evaluation whose `partition_inputs` is `None` inherits the request's.
 
 ```rust
 use std::time::Duration;
-use permguard::ClientOptions;
+use permguard::{ClientOptions, Credentials};
 
 let client = Client::with_options(
-    "https://pdp.example.com",
+    "grpcs://dp-01.billing.acme.internal:7443",
     ClientOptions::default()
-        .with_timeout(Duration::from_secs(5))
-        .with_ca_certificate(std::fs::read("ca.pem")?),
+        .with_resource("permguard://acme.com/global/eu-west-1/data-plane/billing-dp-01")
+        .with_credentials(Credentials::from_env()?)
+        .with_ca_file("/etc/acme/ca.pem")
+        .with_timeout(Duration::from_secs(5)),
 )?;
 
 let configuration = client.get_configuration().await?;
 ```
 
-| Option                   | Sets                                                                                   |
-| ------------------------ | -------------------------------------------------------------------------------------- |
-| `with_timeout`           | the timeout of every call                                                              |
-| `with_header`            | a static header, also sent as gRPC metadata; never `authorization` or `dpop`           |
-| `with_ca_certificate`    | a private CA, the only one every server is checked against; the webpki roots otherwise |
-| `with_credentials`       | the credential, and the identifier of the data plane its tokens are asked for          |
-| `with_platform_endpoint` | the Platform Plane's address; `PERMGUARD_PLATFORM_ENDPOINT` otherwise                  |
-| `with_expect_identifier` | refuses a data plane whose certificate's URI SAN is not the credential's identifier    |
+| Option                   | Sets                                                                                                                       |
+| ------------------------ | -------------------------------------------------------------------------------------------------------------------------- |
+| `with_resource`          | the data plane's identifier, the destination of every token; required with a credential, never taken from the server       |
+| `with_credentials`       | the one credential the client signs in with, see Credentials                                                               |
+| `with_platform_endpoint` | the Platform Plane's address; `PERMGUARD_PLATFORM_ENDPOINT` when not set                                                   |
+| `with_ca_file`           | a PEM file of the authorities every server is checked against, read when the client is built; the webpki roots otherwise   |
+| `with_expect_identifier` | the data plane's certificate must name `resource` as its one URI SAN, else `identity_mismatch` before anything is sent     |
+| `with_timeout`           | the timeout of every call, five seconds by default                                                                         |
+| `with_header`            | a static header, also sent as gRPC metadata; never `authorization` or `dpop`                                               |
 
 An endpoint's host may be a name, an IPv4 address, or an IPv6 address in brackets: `grpc://[::1]:7443`.
 
@@ -210,26 +213,27 @@ use permguard::{Client, ClientOptions, Credentials};
 
 let client = Client::with_options(
     "grpcs://dp-01.billing.acme.internal:7443",
-    ClientOptions::default().with_credentials(
-        "permguard://acme.com/global/eu-west-1/data-plane/billing-dp-01",
-        Credentials::from_env()?,
-    ),
+    ClientOptions::default()
+        .with_resource("permguard://acme.com/global/eu-west-1/data-plane/billing-dp-01")
+        .with_credentials(Credentials::from_env()?),
 )?;
 ```
 
-| Credential  | Environment                                                             | Or                                   |
-| ----------- | ----------------------------------------------------------------------- | ------------------------------------ |
-| Access key  | `PERMGUARD_SECRET_KEY_FILE`: the key file `authority keys create` wrote | `Credentials::access_key_file(path)` |
-| Certificate | `PERMGUARD_TLS_CERT_FILE`, `PERMGUARD_TLS_KEY_FILE`                     | `Credentials::from_files(cert, key)` |
-| SPIFFE      | `SPIFFE_ENDPOINT_SOCKET`: the Workload API                              | `Credentials::spiffe(socket, id)`    |
-| Token       | none: a token given by the caller, never renewed                        | `Credentials::token(token)`          |
+| Credential  | Environment                                                             | In code                                     |
+| ----------- | ----------------------------------------------------------------------- | ------------------------------------------- |
+| Access key  | `PERMGUARD_SECRET_KEY_FILE`: the key file `authority keys create` wrote | `Credentials::from_secret_key_file(path)`   |
+| Certificate | `PERMGUARD_TLS_CERT_FILE`, `PERMGUARD_TLS_KEY_FILE`                     | `Credentials::from_files(cert, key)`        |
+| SPIFFE      | `SPIFFE_ENDPOINT_SOCKET`: the Workload API                              | `Credentials::from_spiffe(socket, id)`      |
+| Token       | none: a token given by the caller, never renewed                        | `Credentials::from_token(token)`            |
 
 `Credentials::from_env` takes the one credential the environment names, and refuses none or more than one.
+These are the only variables the SDK reads, the same in every Permguard SDK: a SPIFFE ID is named in code, `Credentials::from_spiffe(socket, Some(id))`, when the socket gives more than one SVID.
 Every credential but a given token also needs `PERMGUARD_PLATFORM_ENDPOINT`, the Platform Plane's address: there the client reads the Authority Plane's address and issuer, and reads them again every five minutes.
 
-The first argument of `with_credentials` is the data plane's identifier, the token's `resource`: the client never takes it from what the server says, and trusts the server by its DNS name.
+`with_resource` names the data plane's identifier, the token's `resource`: the client never takes it from what the server says, and trusts the server by its DNS name.
 Where a decision must be proved to come from that data plane, `with_expect_identifier` also asks every connection's server certificate to name that identifier as its one URI SAN, as a data plane's attestation does: any other server is refused in the handshake, `identity_mismatch`, before a token is asked or a request sent.
 A credential is sent only over `https://` or `grpcs://`.
+The client connects to every Plane itself and reads no proxy from the environment (`HTTPS_PROXY`, `HTTP_PROXY`): a connection is what its listener's profile, its attestation and its DPoP nonce belong to.
 
 How a token travels depends on the data plane's listener, which the client learns from its TLS handshake:
 
@@ -240,7 +244,7 @@ How a token travels depends on the data plane's listener, which the client learn
 
 A certificate or an SVID is always offered on the wire.
 Files are read again when they change, and an SVID once half its validity has passed: a new certificate gets a new token and a new connection.
-A proof without the data plane's DPoP nonce is signed again with it once, never more.
+A DPoP proof carries the nonce its connection's replica gave: refused `use_dpop_nonce`, the call is signed again with the new nonce and sent once more on the same connection, and a second refusal is the answer.
 An access key's token is a bearer unless the Authority Plane binds every token, as its `regulated` profile does: the client then binds it to a key of its own, kept in memory.
 No token is asked with an expired certificate, and none outlives it.
 
@@ -264,7 +268,8 @@ They follow Permguard's shared vectors, in [tests/vectors](tests/vectors).
 This major version implements `permguard.api.pdp.native.v1`.
 Compatibility is tied to that versioned interface, not to a server minor version.
 
-The contract this release carries is the `pdp.proto` and the shared vectors of the Permguard commit [PERMGUARD_CONTRACT](PERMGUARD_CONTRACT) names: CI fails when the copies in `proto/` and `tests/vectors/` differ from it, and runs the tests against that Permguard, built from its source, over HTTP and gRPC, with its data plane in mTLS and in TLS.
+The contract this release carries is the one of the Permguard [PERMGUARD_CONTRACT](PERMGUARD_CONTRACT) names, a release tag or, until the iteration's release, a commit: its `pdp.proto`, in `proto/`, its shared vectors of identifiers and selectors, in `tests/vectors/`, and its registry of stable codes, in `tests/contracts/`.
+CI fails when a copy differs from it, and runs the end-to-end tests against that Permguard's data plane, built from its source, over HTTP and gRPC, on TLS and mutual TLS.
 It covers the decision interface: a request may ask for a signed response with `request_nonce`, and the answer carries the plane's `attestation` and each decision's `context.evidence`; the discovery document carries the version, lifecycle, limits and response signing.
 The temporal interface, `permguard.api.pdp.temporal.v1alpha1`, is not covered by this SDK.
 
@@ -283,7 +288,7 @@ The gRPC bindings in `src/generated/` are generated from `proto/pdp.proto`; afte
 PERMGUARD_REGENERATE_PROTO=1 cargo build
 ```
 
-`proto/pdp.proto` and `tests/vectors/` are copies of the contracts of the Permguard commit `PERMGUARD_CONTRACT` names; `bash scripts/check-contract.sh` checks them.
+`proto/pdp.proto`, `tests/vectors/` and `tests/contracts/` are copies of the contracts of the Permguard commit `PERMGUARD_CONTRACT` names; `bash scripts/check-contract.sh` checks them.
 
 The end-to-end tests ask a Permguard all-in-one built from that commit: `E2E_SOURCE` names its checkout, and `E2E_BIN` the directory holding the `permguard-all-in-one` and `permguard` built there.
 `bash scripts/e2e-server.sh mtls <directory>` runs it in the foreground with its development configuration, its data plane in mTLS (`tls` for TLS); `E2E_PORT_OFFSET` moves its ports when another server holds them.

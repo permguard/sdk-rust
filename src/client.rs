@@ -3,6 +3,7 @@
 
 use std::collections::BTreeMap;
 use std::future::Future;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -38,14 +39,16 @@ pub struct ClientOptions {
     /// Static HTTP headers or ASCII gRPC metadata; never `authorization` or `dpop`, which only a
     /// credential sends.
     pub headers: BTreeMap<String, String>,
-    /// The PEM certificates of the authorities every server is checked against, the Data Plane,
-    /// the Platform Plane and the Authority Plane alike; the webpki roots when none is given.
-    pub ca_certificates: Vec<Vec<u8>>,
-    /// The credential, and the identifier of the Data Plane its tokens are asked for.
-    pub credentials: Option<(Credentials, String)>,
+    /// A PEM file of the authorities every server is checked against, the Data Plane, the
+    /// Platform Plane and the Authority Plane alike; the webpki roots when none is given.
+    pub ca_file: Option<PathBuf>,
+    /// The identifier of the Data Plane the endpoint reaches: the destination of every token.
+    pub resource: Option<String>,
+    /// The credential the client proves who it is with.
+    pub credentials: Option<Credentials>,
     /// The Platform Plane's address; `PERMGUARD_PLATFORM_ENDPOINT` when unset.
     pub platform_endpoint: Option<String>,
-    /// Refuses a Data Plane whose certificate's URI SAN is not the credential's `resource`.
+    /// Refuses a Data Plane whose certificate's URI SAN is not the `resource`.
     pub expect_identifier: bool,
 }
 
@@ -54,7 +57,8 @@ impl Default for ClientOptions {
         Self {
             timeout: Duration::from_secs(5),
             headers: BTreeMap::new(),
-            ca_certificates: Vec::new(),
+            ca_file: None,
+            resource: None,
             credentials: None,
             platform_endpoint: None,
             expect_identifier: false,
@@ -77,30 +81,33 @@ impl ClientOptions {
         self
     }
 
-    /// Trusts the authority whose PEM certificate is `pem`, and only the authorities given, for
-    /// every server the client reaches.
+    /// Trusts the authorities whose PEM certificates `file` holds, and only those, for every
+    /// server the client reaches. The file is read when the client is built.
     #[must_use]
-    pub fn with_ca_certificate(mut self, pem: impl Into<Vec<u8>>) -> Self {
-        self.ca_certificates.push(pem.into());
+    pub fn with_ca_file(mut self, file: impl Into<PathBuf>) -> Self {
+        self.ca_file = Some(file.into());
         self
     }
 
-    /// Signs in with `credentials`, asking its tokens for `resource`, the identifier of the Data
-    /// Plane the endpoint reaches: `permguard://{org}/{partition}/{region}/data-plane/{name}`.
-    /// The client never takes it from what the server says.
+    /// Names the Data Plane the endpoint reaches by its identifier,
+    /// `permguard://{org}/{partition}/{region}/data-plane/{name}`: the destination every token is
+    /// asked for. The client never takes it from what the server says.
     #[must_use]
-    pub fn with_credentials(
-        mut self,
-        resource: impl Into<String>,
-        credentials: Credentials,
-    ) -> Self {
-        self.credentials = Some((credentials, resource.into()));
+    pub fn with_resource(mut self, resource: impl Into<String>) -> Self {
+        self.resource = Some(resource.into());
+        self
+    }
+
+    /// Signs in with `credentials`, whose tokens are asked for the [`Self::with_resource`].
+    #[must_use]
+    pub fn with_credentials(mut self, credentials: Credentials) -> Self {
+        self.credentials = Some(credentials);
         self
     }
 
     /// Proves that a decision comes from the Data Plane the client named: every connection
-    /// refuses, in its handshake, a server whose certificate's one URI SAN is not the `resource`
-    /// of [`Self::with_credentials`], `identity_mismatch`, before anything is sent.
+    /// refuses, in its handshake, a server whose certificate's one URI SAN is not the
+    /// [`Self::with_resource`], `identity_mismatch`, before anything is sent.
     #[must_use]
     pub fn with_expect_identifier(mut self) -> Self {
         self.expect_identifier = true;
@@ -227,20 +234,25 @@ impl Client {
                 "{name} is a credential's header: give the credential with with_credentials"
             )));
         }
-        let roots = Roots::of(options.ca_certificates)?;
-        let expect_identifier = match (&options.credentials, options.expect_identifier) {
-            (Some((_, resource)), true) => Some(resource.clone()),
+        let ca = match &options.ca_file {
+            Some(file) => vec![std::fs::read(file).map_err(|error| {
+                Error::InvalidOption(format!("reading the CA file {}: {error}", file.display()))
+            })?],
+            None => Vec::new(),
+        };
+        let roots = Roots::of(ca)?;
+        let expect_identifier = match (&options.resource, options.expect_identifier) {
+            (Some(resource), true) => Some(resource.clone()),
             (None, true) => {
                 return Err(Error::InvalidOption(
-                    "the identifier expected is the credential's resource: give it with \
-                     with_credentials"
+                    "the identifier expected is the resource: give it with with_resource"
                         .to_owned(),
                 ));
             }
             (_, false) => None,
         };
-        let auth = match options.credentials {
-            Some((credentials, resource)) => {
+        let auth = match (options.credentials, options.resource) {
+            (Some(credentials), Some(resource)) => {
                 if !target.secure {
                     return Err(Error::InvalidOption(
                         "a credential is sent only over TLS: an https:// or grpcs:// endpoint"
@@ -255,7 +267,14 @@ impl Client {
                     timeout,
                 )?)
             }
-            None => None,
+            (Some(_), None) => {
+                return Err(Error::InvalidOption(
+                    "a credential's tokens are asked for the Data Plane's identifier: give it \
+                     with with_resource"
+                        .to_owned(),
+                ));
+            }
+            (None, _) => None,
         };
         Ok(Self {
             inner: Arc::new(Inner {
@@ -416,7 +435,9 @@ impl Client {
             (false, tls) => {
                 let builder = reqwest::Client::builder()
                     .timeout(inner.timeout)
-                    .redirect(reqwest::redirect::Policy::none());
+                    .redirect(reqwest::redirect::Policy::none())
+                    // The client connects to each Plane itself: no proxy of the environment.
+                    .no_proxy();
                 let builder = match tls {
                     Some((config, _)) => builder.use_preconfigured_tls((*config).clone()),
                     None => builder,

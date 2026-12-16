@@ -109,7 +109,7 @@ impl Ca {
 }
 
 /// A directory of its own for a test's files.
-fn directory(name: &str) -> PathBuf {
+pub(crate) fn directory(name: &str) -> PathBuf {
     static NEXT: AtomicUsize = AtomicUsize::new(0);
     let path = std::env::temp_dir().join(format!(
         "permguard-sdk-{name}-{}-{}",
@@ -562,6 +562,7 @@ impl Lab {
             false,
         );
         let files = directory(name);
+        std::fs::write(files.join("ca.pem"), &ca.pem).unwrap();
 
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let authority_url = format!(
@@ -661,16 +662,17 @@ impl Lab {
             format!("access_key: {ACCESS_KEY}\nsecret_key: {SECRET_KEY}\n"),
         )
         .unwrap();
-        Credentials::access_key_file(file)
+        Credentials::from_secret_key_file(file)
     }
 
     fn client(&self, endpoint: &str, credentials: Credentials) -> Client {
         Client::with_options(
             endpoint,
             ClientOptions::default()
-                .with_ca_certificate(self.ca.pem.clone())
+                .with_ca_file(self.files.join("ca.pem"))
                 .with_platform_endpoint(&self.authority_url)
-                .with_credentials(DATA_PLANE, credentials),
+                .with_resource(DATA_PLANE)
+                .with_credentials(credentials),
         )
         .unwrap()
     }
@@ -1050,12 +1052,12 @@ async fn a_resource_outside_the_platforms_partition_is_refused() {
     let client = Client::with_options(
         &lab.http,
         ClientOptions::default()
-            .with_ca_certificate(lab.ca.pem.clone())
+            .with_ca_file(lab.files.join("ca.pem"))
             .with_platform_endpoint(&lab.authority_url)
-            .with_credentials(
+            .with_resource(
                 "permguard://acme.com/0198f2aa-0000-7000-8000-000000000010/eu-west-1/data-plane/dp",
-                lab.attestation(&rcgen::PKCS_ECDSA_P256_SHA256, false),
-            ),
+            )
+            .with_credentials(lab.attestation(&rcgen::PKCS_ECDSA_P256_SHA256, false)),
     )
     .unwrap();
     assert_eq!(
@@ -1071,11 +1073,13 @@ async fn a_resource_outside_the_platforms_partition_is_refused() {
 #[test]
 fn the_resource_and_the_given_token_are_checked_when_the_client_is_built() {
     let build = |resource: &str, credentials: Credentials, platform: Option<&str>| {
-        let mut options = ClientOptions::default().with_credentials(resource, credentials);
+        let mut options = ClientOptions::default()
+            .with_resource(resource)
+            .with_credentials(credentials);
         options.platform_endpoint = platform.map(str::to_owned);
         Client::with_options("https://dp.acme.com:7443", options)
     };
-    let key = || Credentials::access_key_file("/billing.key");
+    let key = || Credentials::from_secret_key_file("/billing.key");
     for resource in [
         "permguard://acme.com/global/eu-west-1/control-plane/billing",
         "permguard://acme.com/global/eu-west-1/data-plane/billing-dp-01/tenants/application",
@@ -1093,19 +1097,27 @@ fn the_resource_and_the_given_token_are_checked_when_the_client_is_built() {
         build(DATA_PLANE, key(), Some("http://p.acme.com")),
         Err(Error::InvalidOption(_))
     ));
+    // A credential's tokens need the Data Plane they are for.
+    assert!(matches!(
+        Client::with_options(
+            "https://dp.acme.com:7443",
+            ClientOptions::default().with_credentials(key()),
+        ),
+        Err(Error::InvalidOption(_))
+    ));
     let bound = access_token(&json!({ "aud": DATA_PLANE, "cnf": { "jkt": "x" } }));
     let elsewhere =
         access_token(&json!({ "aud": "permguard://acme.com/global/eu-west-1/data-plane/x" }));
     for token in [bound, elsewhere, "not.a-token".to_owned()] {
         assert!(matches!(
-            build(DATA_PLANE, Credentials::token(token), None),
+            build(DATA_PLANE, Credentials::from_token(token), None),
             Err(Error::Credential(_))
         ));
     }
     assert!(
         build(
             DATA_PLANE,
-            Credentials::token(access_token(&json!({ "aud": DATA_PLANE }))),
+            Credentials::from_token(access_token(&json!({ "aud": DATA_PLANE }))),
             None
         )
         .is_ok()
@@ -1122,9 +1134,10 @@ async fn a_client_expecting_the_identifier_reaches_only_the_plane_it_named() {
         Client::with_options(
             endpoint,
             ClientOptions::default()
-                .with_ca_certificate(lab.ca.pem.clone())
+                .with_ca_file(lab.files.join("ca.pem"))
                 .with_platform_endpoint(&lab.authority_url)
-                .with_credentials(resource, credentials)
+                .with_resource(resource)
+                .with_credentials(credentials)
                 .with_expect_identifier(),
         )
         .unwrap()

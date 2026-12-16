@@ -19,7 +19,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         // PERMGUARD_TLS_CERT_FILE with PERMGUARD_TLS_KEY_FILE, or SPIFFE_ENDPOINT_SOCKET.
         Some(resource) => Client::with_options(
             endpoint,
-            ClientOptions::default().with_credentials(resource, Credentials::from_env()?),
+            ClientOptions::default()
+                .with_resource(resource)
+                .with_credentials(Credentials::from_env()?),
         )?,
         None => Client::new(endpoint)?,
     };

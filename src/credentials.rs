@@ -96,12 +96,12 @@ impl Credentials {
             )));
         }
         match (secret, certificate, key, socket) {
-            (Some(secret), ..) => Ok(Self::access_key_file(secret)),
+            (Some(secret), ..) => Ok(Self::from_secret_key_file(secret)),
             (_, Some(certificate), Some(key), _) => Ok(Self::from_files(certificate, key)),
             (_, Some(_), None, _) | (_, None, Some(_), _) => Err(Error::Credential(format!(
                 "a certificate is named with its key: {TLS_CERT_FILE} and {TLS_KEY_FILE} together"
             ))),
-            (.., Some(socket)) => Self::spiffe(&socket, None),
+            (.., Some(socket)) => Self::from_spiffe(&socket, None),
             _ => unreachable!("exactly one credential is named"),
         }
     }
@@ -117,13 +117,13 @@ impl Credentials {
 
     /// A service account's key file, as `permguard authority keys create` wrote it: an
     /// `access_key:` line and a `secret_key:` line.
-    pub fn access_key_file(file: impl Into<PathBuf>) -> Self {
+    pub fn from_secret_key_file(file: impl Into<PathBuf>) -> Self {
         Self(Credential::AccessKey(file.into()))
     }
 
     /// The X.509-SVID of the SPIFFE Workload API at `socket`, `unix:///…` or `tcp://<ip>:<port>`:
     /// the one of `id` when the socket gives several.
-    pub fn spiffe(socket: &str, id: Option<&str>) -> Result<Self, Error> {
+    pub fn from_spiffe(socket: &str, id: Option<&str>) -> Result<Self, Error> {
         WorkloadApi::new(socket, id)
             .map(|api| Self(Credential::Spiffe(Arc::new(api))))
             .map_err(Error::Credential)
@@ -131,7 +131,7 @@ impl Credentials {
 
     /// A token the caller obtained elsewhere, sent as it is and never renewed: an access key's
     /// bearer, toward a TLS listener only.
-    pub fn token(token: impl Into<String>) -> Self {
+    pub fn from_token(token: impl Into<String>) -> Self {
         Self(Credential::Token(Zeroizing::new(token.into())))
     }
 }

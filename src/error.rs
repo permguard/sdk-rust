@@ -31,6 +31,8 @@ impl Refusal {
     pub const VALIDATION: &'static str = "validation";
     /// The class of a token the client refuses, or a Plane's denial for its credential.
     pub const AUTHORIZATION: &'static str = "authorization";
+    /// The class of a server that is reached but is not the one the client expects.
+    pub const CONFLICT: &'static str = "conflict";
     /// A call whose timeout passed before the server answered.
     pub const TIMEOUT: &'static str = "timeout";
     /// A call that could not reach the server, or whose answer never arrived.

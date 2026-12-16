@@ -29,9 +29,8 @@ fn variable(name: &str) -> String {
 
 fn options() -> ClientOptions {
     let tls = variable("E2E_TLS");
-    let ca = std::fs::read(format!("{tls}/ca.pem")).unwrap();
     ClientOptions::default()
-        .with_ca_certificate(ca)
+        .with_ca_file(format!("{tls}/ca.pem"))
         .with_platform_endpoint(variable("E2E_PLATFORM"))
 }
 
@@ -41,7 +40,8 @@ fn client(endpoint: &str, credentials: Option<Credentials>) -> Client {
     let mut options = options();
     if let Some(credentials) = credentials {
         options = options
-            .with_credentials(variable("E2E_RESOURCE"), credentials)
+            .with_resource(variable("E2E_RESOURCE"))
+            .with_credentials(credentials)
             .with_expect_identifier();
     }
     Client::with_options(endpoint, options).unwrap()
@@ -166,7 +166,8 @@ async fn another_data_plane_is_refused() {
         let client = Client::with_options(
             &endpoint,
             options()
-                .with_credentials(&other, developer())
+                .with_resource(&other)
+                .with_credentials(developer())
                 .with_expect_identifier(),
         )
         .unwrap();

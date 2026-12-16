@@ -432,14 +432,14 @@ async fn grpcs_completes_a_tls_handshake_and_carries_the_given_token() {
 
     let endpoint = format!("grpcs://localhost:{}", address.port());
     let given = crate::auth_tests::access_token(&json!({ "aud": crate::auth_tests::DATA_PLANE }));
+    let ca_file = crate::auth_tests::directory("grpcs").join("ca.pem");
+    std::fs::write(&ca_file, cert.pem()).unwrap();
     let client = Client::with_options(
         &endpoint,
         ClientOptions::default()
-            .with_ca_certificate(cert.pem())
-            .with_credentials(
-                crate::auth_tests::DATA_PLANE,
-                Credentials::token(given.clone()),
-            ),
+            .with_ca_file(&ca_file)
+            .with_resource(crate::auth_tests::DATA_PLANE)
+            .with_credentials(Credentials::from_token(given.clone())),
     )
     .unwrap();
     assert!(client.evaluate(&sample_request()).await.unwrap().decision);
@@ -472,11 +472,13 @@ async fn grpcs_completes_a_tls_handshake_and_carries_the_given_token() {
         Client::with_options(
             format!("grpc://localhost:{}", address.port()),
             ClientOptions::default()
-                .with_credentials(crate::auth_tests::DATA_PLANE, Credentials::token(given)),
+                .with_resource(crate::auth_tests::DATA_PLANE)
+                .with_credentials(Credentials::from_token(given)),
         ),
         Err(Error::InvalidOption(_))
     ));
     server.abort();
+    let _ = std::fs::remove_dir_all(ca_file.parent().unwrap());
 }
 
 /// BUG-0306, BUG-0307: 2^53 crosses gRPC, as the server takes it; an integer past it is the
