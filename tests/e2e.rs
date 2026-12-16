@@ -6,7 +6,8 @@
 //! ledger `e2e/policies` that permits `User:alice` to `read`. The client signs in with the
 //! development `developer` certificate, asks its token at the Authority Plane the Platform Plane
 //! names, and sends it as the listener's profile asks: `cnf.x5t#S256` beside the certificate on
-//! mTLS, `cnf.jkt` with a DPoP proof on TLS. Run with `cargo test --test e2e -- --ignored`.
+//! mTLS, `cnf.jkt` with a DPoP proof on TLS. It expects the Data Plane's certificate, its
+//! attestation, to name its identifier. Run with `cargo test --test e2e -- --ignored`.
 //!
 //! | Variable       | What it names                                            |
 //! | -------------- | -------------------------------------------------------- |
@@ -26,14 +27,22 @@ fn variable(name: &str) -> String {
         .unwrap_or_else(|_| panic!("{name} names what scripts/e2e-server.sh started"))
 }
 
-fn client(endpoint: &str, credentials: Option<Credentials>) -> Client {
+fn options() -> ClientOptions {
     let tls = variable("E2E_TLS");
     let ca = std::fs::read(format!("{tls}/ca.pem")).unwrap();
-    let mut options = ClientOptions::default()
+    ClientOptions::default()
         .with_ca_certificate(ca)
-        .with_platform_endpoint(variable("E2E_PLATFORM"));
+        .with_platform_endpoint(variable("E2E_PLATFORM"))
+}
+
+/// A client of the Data Plane: with a credential, one that also expects the Data Plane's
+/// certificate to name its identifier.
+fn client(endpoint: &str, credentials: Option<Credentials>) -> Client {
+    let mut options = options();
     if let Some(credentials) = credentials {
-        options = options.with_credentials(variable("E2E_RESOURCE"), credentials);
+        options = options
+            .with_credentials(variable("E2E_RESOURCE"), credentials)
+            .with_expect_identifier();
     }
     Client::with_options(endpoint, options).unwrap()
 }
@@ -61,8 +70,9 @@ fn refusal_code(error: Error) -> String {
     }
 }
 
-/// Over both transports, with the developer's certificate: a permit with its decision evidence,
-/// a deny, a batch, a refusal of an unknown ledger, a signed response, and the discovery document.
+/// Over both transports, with the developer's certificate and the Data Plane's identifier
+/// expected: a permit with its decision evidence, a deny, a batch, a refusal of an unknown ledger,
+/// a signed response, and the discovery document.
 #[tokio::test]
 #[ignore = "needs the Permguard scripts/e2e-server.sh starts"]
 async fn against_a_real_permguard() {
@@ -142,5 +152,25 @@ async fn without_a_credential() {
         } else {
             assert!(answer.unwrap().decision, "{endpoint}");
         }
+    }
+}
+
+/// A client that expects another Data Plane than the one answering is refused in the handshake,
+/// `identity_mismatch`, before any token is asked.
+#[tokio::test]
+#[ignore = "needs the Permguard scripts/e2e-server.sh starts"]
+async fn another_data_plane_is_refused() {
+    let resource = variable("E2E_RESOURCE");
+    let other = format!("{}-other", resource);
+    for endpoint in [variable("E2E_HTTP"), variable("E2E_GRPC")] {
+        let client = Client::with_options(
+            &endpoint,
+            options()
+                .with_credentials(&other, developer())
+                .with_expect_identifier(),
+        )
+        .unwrap();
+        let code = refusal_code(client.evaluate(&ask("alice")).await.unwrap_err());
+        assert_eq!(code, "identity_mismatch", "{endpoint}");
     }
 }

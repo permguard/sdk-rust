@@ -549,8 +549,18 @@ impl Drop for Lab {
 
 impl Lab {
     async fn start(name: &str, data_plane: ClientAuth) -> Self {
+        Self::serving(name, data_plane, Some(DATA_PLANE)).await
+    }
+
+    /// The same, the Planes' certificate naming `identifier` as its URI SAN, or none.
+    async fn serving(name: &str, data_plane: ClientAuth, identifier: Option<&str>) -> Self {
         let ca = Ca::new();
-        let server = ca.issue(&["localhost"], None, &rcgen::PKCS_ECDSA_P256_SHA256, false);
+        let server = ca.issue(
+            &["localhost"],
+            identifier,
+            &rcgen::PKCS_ECDSA_P256_SHA256,
+            false,
+        );
         let files = directory(name);
 
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1100,4 +1110,70 @@ fn the_resource_and_the_given_token_are_checked_when_the_client_is_built() {
         )
         .is_ok()
     );
+}
+
+/// SDKs (`expect_identifier`): a client that expects its Data Plane's identifier reaches it only
+/// when the server's certificate names exactly `resource` as its URI SAN, on mTLS and TLS
+/// listeners, over HTTP and gRPC; another identifier, or none, is refused `identity_mismatch` in
+/// the handshake, before any token is asked or any request sent.
+#[tokio::test]
+async fn a_client_expecting_the_identifier_reaches_only_the_plane_it_named() {
+    let expecting = |lab: &Lab, endpoint: &str, resource: &str, credentials: Credentials| {
+        Client::with_options(
+            endpoint,
+            ClientOptions::default()
+                .with_ca_certificate(lab.ca.pem.clone())
+                .with_platform_endpoint(&lab.authority_url)
+                .with_credentials(resource, credentials)
+                .with_expect_identifier(),
+        )
+        .unwrap()
+    };
+    for client_auth in [ClientAuth::Required, ClientAuth::None] {
+        let lab = Lab::start("expect", client_auth).await;
+        let credentials = lab.attestation(&rcgen::PKCS_ECDSA_P256_SHA256, false);
+        for endpoint in [lab.http.clone(), lab.grpc.clone()] {
+            let client = expecting(&lab, &endpoint, DATA_PLANE, credentials.clone());
+            assert!(
+                client.evaluate(&ask()).await.unwrap().decision,
+                "{endpoint}"
+            );
+        }
+        let issued = lab.issued().len();
+        for endpoint in [lab.http.clone(), lab.grpc.clone()] {
+            let other = "permguard://acme.com/global/eu-west-1/data-plane/billing-dp-02";
+            let client = expecting(&lab, &endpoint, other, credentials.clone());
+            let refused = refusal(client.evaluate(&ask()).await.unwrap_err());
+            assert_eq!(refused.code, Refusal::IDENTITY_MISMATCH, "{endpoint}");
+            assert!(refused.message.contains(DATA_PLANE), "{}", refused.message);
+        }
+        assert_eq!(
+            lab.issued().len(),
+            issued,
+            "no token asked of a Plane refused"
+        );
+    }
+
+    let lab = Lab::serving("expect-none", ClientAuth::None, None).await;
+    let served = lab.plane.lock().unwrap().served.len();
+    for endpoint in [lab.http.clone(), lab.grpc.clone()] {
+        let client = expecting(&lab, &endpoint, DATA_PLANE, lab.access_key());
+        let refused = refusal(client.evaluate(&ask()).await.unwrap_err());
+        assert_eq!(refused.code, Refusal::IDENTITY_MISMATCH, "{endpoint}");
+    }
+    assert!(lab.issued().is_empty());
+    assert_eq!(lab.plane.lock().unwrap().served.len(), served);
+}
+
+/// The identifier expected is the credential's `resource`: expecting one without a credential
+/// is refused when the client is built.
+#[test]
+fn expecting_an_identifier_needs_the_credentials_resource() {
+    assert!(matches!(
+        Client::with_options(
+            "https://dp.acme.com:7443",
+            ClientOptions::default().with_expect_identifier()
+        ),
+        Err(Error::InvalidOption(_))
+    ));
 }

@@ -43,6 +43,8 @@ impl Refusal {
     pub const INVALID_SELECTOR: &'static str = "invalid_selector";
     /// A listener asks for a client certificate, and the credential has none to show.
     pub const TLS_CLIENT_CERTIFICATE_REQUIRED: &'static str = "tls_client_certificate_required";
+    /// A server whose certificate names another identifier than the one the client expects.
+    pub const IDENTITY_MISMATCH: &'static str = "identity_mismatch";
     /// A token the client did not ask for, or one a Plane does not accept.
     pub const UNAUTHENTICATED: &'static str = "unauthenticated";
     /// A DPoP proof without the server's current nonce (RFC 9449, section 8).

@@ -25,6 +25,15 @@ offset="${E2E_PORT_OFFSET:-0}"
 OFFSET="$offset" WORK="$work" perl -pe \
   's/(127\.0\.0\.1|localhost):(5443|5444|5445|6443|7443|8443|9443|10443|11443)\b/$1.":".($2+$ENV{OFFSET})/ge; s{^working_dir: .*}{working_dir: $ENV{WORK}/volume}' \
   "$E2E_SOURCE/crates/permguard-all-in-one/config.local-${mode}.yml" > "$work/config.yml"
+# The Data Plane's listener serves its attestation, `tls/data-plane.pem`, whose URI SAN is the Data
+# Plane's identifier, so a client that expects it reaches it; its `public_url` is the address the
+# client calls, which a DPoP proof names.
+perl -0pi -e 's{^(dataPlane:\n.*?)(?=^  mirrors:)}{
+  my $block = $1;
+  $block =~ s{tls/server\.(pem|key)}{tls/data-plane.$1}g;
+  $block =~ s{^(\s+)addr: 127\.0\.0\.1:(\d+)\n}{$1addr: 127.0.0.1:$2\n$1public_url: "https://localhost:$2"\n}gm;
+  $block
+}gsme' "$work/config.yml"
 echo "$mode" > "$work/mode"
 echo "$offset" > "$work/offset"
 cd "$work"

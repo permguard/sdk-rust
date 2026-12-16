@@ -193,6 +193,7 @@ let configuration = client.get_configuration().await?;
 | `with_ca_certificate`    | a private CA, the only one every server is checked against; the webpki roots otherwise |
 | `with_credentials`       | the credential, and the identifier of the data plane its tokens are asked for          |
 | `with_platform_endpoint` | the Platform Plane's address; `PERMGUARD_PLATFORM_ENDPOINT` otherwise                  |
+| `with_expect_identifier` | refuses a data plane whose certificate's URI SAN is not the credential's identifier    |
 
 An endpoint's host may be a name, an IPv4 address, or an IPv6 address in brackets: `grpc://[::1]:7443`.
 
@@ -227,6 +228,7 @@ let client = Client::with_options(
 Every credential but a given token also needs `PERMGUARD_PLATFORM_ENDPOINT`, the Platform Plane's address: there the client reads the Authority Plane's address and issuer, and reads them again every five minutes.
 
 The first argument of `with_credentials` is the data plane's identifier, the token's `resource`: the client never takes it from what the server says, and trusts the server by its DNS name.
+Where a decision must be proved to come from that data plane, `with_expect_identifier` also asks every connection's server certificate to name that identifier as its one URI SAN, as a data plane's attestation does: any other server is refused in the handshake, `identity_mismatch`, before a token is asked or a request sent.
 A credential is sent only over `https://` or `grpcs://`.
 
 How a token travels depends on the data plane's listener, which the client learns from its TLS handshake:

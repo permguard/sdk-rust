@@ -16,10 +16,11 @@ mode="$(cat "$work/mode")"
 offset="$(cat "$work/offset")"
 tls="$work/volume/tls"
 platform="https://localhost:$((11443 + offset))"
-# The Control and Data Planes' listeners name no `public_url`: a DPoP proof names the address they
-# bind, 127.0.0.1, which their certificate holds.
+# The Control Plane's listener names no `public_url`: a DPoP proof names the address it binds,
+# 127.0.0.1, which its certificate holds. The Data Plane's is `https://localhost:<port>`, the name
+# its attestation holds beside its identifier (scripts/e2e-server.sh).
 control="https://127.0.0.1:$((6443 + offset))"
-data="https://127.0.0.1:$((7443 + offset))"
+data="https://localhost:$((7443 + offset))"
 authority="https://localhost:$((8443 + offset))"
 identifiers="permguard://localhost/global/local"
 export HOME="$work/home"
@@ -82,7 +83,7 @@ done
 
 cat <<VARS
 E2E_HTTP=$data
-E2E_GRPC=grpcs://127.0.0.1:$((7443 + offset))
+E2E_GRPC=grpcs://localhost:$((7443 + offset))
 E2E_RESOURCE=$identifiers/data-plane/local
 E2E_PLATFORM=$platform
 E2E_TLS=$tls

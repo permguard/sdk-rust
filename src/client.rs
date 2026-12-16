@@ -18,7 +18,7 @@ use crate::mapper::{configuration_from_proto, request_to_proto, response_from_pr
 use crate::model::{Configuration, EvaluateRequest, EvaluateResponse};
 use crate::proto;
 use crate::proto::policy_decision_point_client::PolicyDecisionPointClient;
-use crate::tls::{Listener, Roots};
+use crate::tls::{Expected, Listener, Roots};
 
 const EVALUATION_PATH: &str = "/access/v1/evaluation";
 const EVALUATIONS_PATH: &str = "/access/v1/evaluations";
@@ -45,6 +45,8 @@ pub struct ClientOptions {
     pub credentials: Option<(Credentials, String)>,
     /// The Platform Plane's address; `PERMGUARD_PLATFORM_ENDPOINT` when unset.
     pub platform_endpoint: Option<String>,
+    /// Refuses a Data Plane whose certificate's URI SAN is not the credential's `resource`.
+    pub expect_identifier: bool,
 }
 
 impl Default for ClientOptions {
@@ -55,6 +57,7 @@ impl Default for ClientOptions {
             ca_certificates: Vec::new(),
             credentials: None,
             platform_endpoint: None,
+            expect_identifier: false,
         }
     }
 }
@@ -95,6 +98,15 @@ impl ClientOptions {
         self
     }
 
+    /// Proves that a decision comes from the Data Plane the client named: every connection
+    /// refuses, in its handshake, a server whose certificate's one URI SAN is not the `resource`
+    /// of [`Self::with_credentials`], `identity_mismatch`, before anything is sent.
+    #[must_use]
+    pub fn with_expect_identifier(mut self) -> Self {
+        self.expect_identifier = true;
+        self
+    }
+
     /// The Platform Plane's address, where the client reads which Authority Plane gives its
     /// tokens; `PERMGUARD_PLATFORM_ENDPOINT` when unset.
     #[must_use]
@@ -119,12 +131,19 @@ struct Target {
 /// its handshake told, and the nonce the Plane last gave.
 struct Session {
     attested: Option<Arc<Attested>>,
+    /// The identifier its server's certificate must name, when the client expects one.
+    expected: Option<Expected>,
     listener: Listener,
     transport: Transport,
     nonce: std::sync::Mutex<Option<String>>,
 }
 
 impl Session {
+    /// The refusal of a server that named another identifier than the one expected.
+    fn mismatch(&self) -> Option<Error> {
+        self.expected.as_ref().and_then(Expected::refusal)
+    }
+
     fn nonce(&self) -> Option<String> {
         self.nonce
             .lock()
@@ -164,6 +183,8 @@ struct Inner {
     grpc_headers: Vec<GrpcHeader>,
     roots: Roots,
     auth: Option<Auth>,
+    /// The identifier every Data Plane connection's certificate must name.
+    expect_identifier: Option<String>,
     session: Mutex<Option<Arc<Session>>>,
 }
 
@@ -207,6 +228,17 @@ impl Client {
             )));
         }
         let roots = Roots::of(options.ca_certificates)?;
+        let expect_identifier = match (&options.credentials, options.expect_identifier) {
+            (Some((_, resource)), true) => Some(resource.clone()),
+            (None, true) => {
+                return Err(Error::InvalidOption(
+                    "the identifier expected is the credential's resource: give it with \
+                     with_credentials"
+                        .to_owned(),
+                ));
+            }
+            (_, false) => None,
+        };
         let auth = match options.credentials {
             Some((credentials, resource)) => {
                 if !target.secure {
@@ -233,6 +265,7 @@ impl Client {
                 target,
                 roots,
                 auth,
+                expect_identifier,
                 session: Mutex::new(None),
             }),
         })
@@ -337,41 +370,66 @@ impl Client {
             }
         }
         let target = &inner.target;
-        let listener = match &inner.auth {
-            Some(_) => {
+        let expected = inner.expect_identifier.clone().map(Expected::new);
+        let scheme = if target.secure { "https" } else { "http" };
+        let tls = if target.secure {
+            Some(inner.roots.plane(attested.as_deref(), expected.as_ref())?)
+        } else {
+            None
+        };
+        let listener = match (&inner.auth, &tls) {
+            (Some(_), Some(tls)) => {
                 crate::tls::listener(
-                    &inner.roots,
+                    tls.clone(),
+                    expected.as_ref(),
                     &target.host,
                     target.port,
-                    attested.as_deref(),
                     inner.timeout,
                 )
                 .await?
             }
-            None => Listener::Tls,
+            _ => Listener::Tls,
         };
-        let transport = if target.grpc {
-            let scheme = if target.secure { "https" } else { "http" };
-            let endpoint = Endpoint::from_shared(format!("{scheme}://{}", target.authority))?;
-            let endpoint = if target.secure {
-                endpoint.tls_config(inner.roots.grpc_tls(attested.as_deref()))?
-            } else {
-                endpoint
-            };
-            Transport::Grpc {
-                channel: endpoint.connect_lazy(),
+        let transport = match (target.grpc, tls) {
+            (true, Some((config, _))) => {
+                let (host, port) = (target.host.clone(), target.port);
+                // The channel's connections are made with the client's own TLS, so each checks
+                // what the client checks of its server; tonic speaks HTTP/2 over them.
+                let connector = tower::service_fn(move |_: http::Uri| {
+                    let (config, host) = (Arc::clone(&config), host.clone());
+                    async move {
+                        crate::tls::connect(config, &host, port)
+                            .await
+                            .map(hyper_util::rt::TokioIo::new)
+                    }
+                });
+                let endpoint = Endpoint::from_shared(format!("http://{}", target.authority))?
+                    .connect_timeout(inner.timeout);
+                Transport::Grpc {
+                    channel: endpoint.connect_with_connector_lazy(connector),
+                }
             }
-        } else {
-            let scheme = if target.secure { "https" } else { "http" };
-            Transport::Http {
-                base: format!("{scheme}://{}", target.authority),
-                client: inner
-                    .roots
-                    .http_client(attested.as_deref(), inner.timeout)?,
+            (true, None) => Transport::Grpc {
+                channel: Endpoint::from_shared(format!("http://{}", target.authority))?
+                    .connect_lazy(),
+            },
+            (false, tls) => {
+                let builder = reqwest::Client::builder()
+                    .timeout(inner.timeout)
+                    .redirect(reqwest::redirect::Policy::none());
+                let builder = match tls {
+                    Some((config, _)) => builder.use_preconfigured_tls((*config).clone()),
+                    None => builder,
+                };
+                Transport::Http {
+                    base: format!("{scheme}://{}", target.authority),
+                    client: builder.build()?,
+                }
             }
         };
         let session = Arc::new(Session {
             attested,
+            expected,
             listener,
             transport,
             nonce: std::sync::Mutex::new(None),
@@ -418,7 +476,10 @@ impl Client {
                     request = request.header(name, value);
                 }
             }
-            let response = request.send().await.map_err(http_failure)?;
+            let response = request
+                .send()
+                .await
+                .map_err(|error| session.mismatch().unwrap_or_else(|| http_failure(error)))?;
             let nonce = response
                 .headers()
                 .get("dpop-nonce")
@@ -508,7 +569,9 @@ impl Client {
                             auth.forget().await;
                         }
                     }
-                    return Err(refusal_from_grpc(status));
+                    return Err(session
+                        .mismatch()
+                        .unwrap_or_else(|| refusal_from_grpc(status)));
                 }
             }
         }

@@ -5,17 +5,21 @@
 //! handshake says of it. A listener that asks for a client certificate runs mTLS and takes the
 //! token bound to the certificate; one that asks for none runs TLS and takes the token bound to
 //! the key, with a DPoP proof. The client learns which from a handshake of its own, showing its
-//! attestation, made once per connection it opens toward the Plane.
+//! attestation, made once per connection it opens toward the Plane. Asked to, it also refuses a
+//! Data Plane whose certificate's URI SAN is not the identifier the caller named (`resource`).
 
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use rustls::RootCertStore;
 use rustls::client::ResolvesClientCert;
+use rustls::client::WebPkiServerVerifier;
+use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::pki_types::pem::PemObject as _;
-use rustls::pki_types::{CertificateDer, ServerName};
+use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
 use rustls::sign::CertifiedKey;
+use rustls::{DigitallySignedStruct, RootCertStore};
+use x509_parser::prelude::{FromDer as _, X509Certificate};
 
 use crate::credentials::Attested;
 use crate::error::{Error, Refusal};
@@ -104,32 +108,179 @@ impl Roots {
         Ok(builder.build()?)
     }
 
-    /// The TLS of a `grpcs://` channel trusting these authorities only, showing `attested` when
-    /// the server asks.
-    pub(crate) fn grpc_tls(
+    /// The TLS of a connection to the Data Plane: these authorities only, `attested` shown when
+    /// the server asks, and, with `expected`, a server whose certificate does not name that
+    /// identifier refused in the handshake, before anything is sent.
+    pub(crate) fn plane(
         &self,
         attested: Option<&Attested>,
-    ) -> tonic::transport::ClientTlsConfig {
-        let mut tls = tonic::transport::ClientTlsConfig::new();
-        if self.pem.is_empty() {
-            tls = tls.with_webpki_roots();
-        }
-        for pem in &self.pem {
-            tls = tls.ca_certificate(tonic::transport::Certificate::from_pem(pem));
-        }
-        if let Some(attested) = attested {
-            tls = tls.identity(tonic::transport::Identity::from_pem(
-                &attested.chain_pem,
-                attested.key_pem.as_slice(),
-            ));
-        }
-        tls
+        expected: Option<&Expected>,
+    ) -> Result<(Arc<rustls::ClientConfig>, Arc<Showing>), Error> {
+        let showing = Arc::new(Showing {
+            certified: attested
+                .map(Attested::certified)
+                .transpose()
+                .map_err(Error::Credential)?,
+            asked: AtomicBool::new(false),
+        });
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let webpki = WebPkiServerVerifier::builder_with_provider(
+            Arc::new(self.store()?),
+            Arc::clone(&provider),
+        )
+        .build()
+        .map_err(|error| Error::InvalidOption(format!("TLS: {error}")))?;
+        let verifier: Arc<dyn ServerCertVerifier> = match expected {
+            Some(expected) => Arc::new(Expecting {
+                webpki,
+                expected: expected.clone(),
+            }),
+            None => webpki,
+        };
+        let mut config = rustls::ClientConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .map_err(|error| Error::InvalidOption(format!("TLS: {error}")))?
+            .dangerous()
+            .with_custom_certificate_verifier(verifier)
+            .with_client_cert_resolver(Arc::clone(&showing) as Arc<dyn ResolvesClientCert>);
+        config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+        Ok((Arc::new(config), showing))
     }
+}
+
+/// The identifier a Data Plane's certificate must name, its one URI SAN, and the refusal of the
+/// last server that named another.
+#[derive(Debug, Clone)]
+pub(crate) struct Expected {
+    identifier: String,
+    refused: Arc<Mutex<Option<String>>>,
+}
+
+impl Expected {
+    pub(crate) fn new(identifier: String) -> Self {
+        Self {
+            identifier,
+            refused: Arc::new(Mutex::new(None)),
+        }
+    }
+
+    /// The refusal of a server whose certificate named another identifier, when one did.
+    pub(crate) fn refusal(&self) -> Option<Error> {
+        let refused = self
+            .refused
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()?;
+        Some(
+            Refusal {
+                error_class: "conflict".to_owned(),
+                ..Refusal::validation(Refusal::IDENTITY_MISMATCH, refused)
+            }
+            .into(),
+        )
+    }
+}
+
+/// The webpki checks, then the identifier: a certificate whose URI SANs are not exactly the one
+/// expected is refused.
+#[derive(Debug)]
+struct Expecting {
+    webpki: Arc<WebPkiServerVerifier>,
+    expected: Expected,
+}
+
+impl ServerCertVerifier for Expecting {
+    fn verify_server_cert(
+        &self,
+        end_entity: &CertificateDer<'_>,
+        intermediates: &[CertificateDer<'_>],
+        server_name: &ServerName<'_>,
+        ocsp_response: &[u8],
+        now: UnixTime,
+    ) -> Result<ServerCertVerified, rustls::Error> {
+        let verified = self.webpki.verify_server_cert(
+            end_entity,
+            intermediates,
+            server_name,
+            ocsp_response,
+            now,
+        )?;
+        let named = X509Certificate::from_der(end_entity.as_ref())
+            .map(|(_, certificate)| {
+                crate::credentials::uri_sans(&certificate)
+                    .into_iter()
+                    .map(str::to_owned)
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+        if named == [self.expected.identifier.as_str()] {
+            return Ok(verified);
+        }
+        let why = format!(
+            "the server is not {}: its certificate names {}",
+            self.expected.identifier,
+            if named.is_empty() {
+                "no identifier".to_owned()
+            } else {
+                named.join(", ")
+            }
+        );
+        *self
+            .expected
+            .refused
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(why.clone());
+        Err(rustls::Error::General(why))
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        certificate: &CertificateDer<'_>,
+        signature: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        self.webpki
+            .verify_tls12_signature(message, certificate, signature)
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        certificate: &CertificateDer<'_>,
+        signature: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        self.webpki
+            .verify_tls13_signature(message, certificate, signature)
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
+        self.webpki.supported_verify_schemes()
+    }
+}
+
+/// A host as a TLS server name and a socket address take it: an IPv6 literal without brackets.
+pub(crate) fn bare(host: &str) -> &str {
+    host.trim_start_matches('[').trim_end_matches(']')
+}
+
+/// A TLS connection to `host` and `port` with `config`.
+pub(crate) async fn connect(
+    config: Arc<rustls::ClientConfig>,
+    host: &str,
+    port: u16,
+) -> std::io::Result<tokio_rustls::client::TlsStream<tokio::net::TcpStream>> {
+    let host = bare(host);
+    let name = ServerName::try_from(host.to_owned())
+        .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidInput, error))?;
+    let stream = tokio::net::TcpStream::connect((host, port)).await?;
+    tokio_rustls::TlsConnector::from(config)
+        .connect(name, stream)
+        .await
 }
 
 /// The client certificate a handshake shows, and whether its server asked for one.
 #[derive(Debug)]
-struct Showing {
+pub(crate) struct Showing {
     certified: Option<Arc<CertifiedKey>>,
     asked: AtomicBool,
 }
@@ -145,46 +296,26 @@ impl ResolvesClientCert for Showing {
     }
 }
 
-/// The profile of the listener at `host` and `port`: a handshake showing `attested`, whose server
-/// did or did not ask for a client certificate. A server that asks for one and then refuses the
-/// handshake, as an mTLS listener refuses a client without one, is an mTLS listener all the same.
+/// The profile of the listener at `host` and `port`: a handshake of `config`, whose server did or
+/// did not ask `showing` for a client certificate. A server that asks for one and then refuses the
+/// handshake, as an mTLS listener refuses a client without one, is an mTLS listener all the same;
+/// a server that names another identifier than the one expected is refused.
 pub(crate) async fn listener(
-    roots: &Roots,
+    (config, showing): (Arc<rustls::ClientConfig>, Arc<Showing>),
+    expected: Option<&Expected>,
     host: &str,
     port: u16,
-    attested: Option<&Attested>,
     timeout: Duration,
 ) -> Result<Listener, Error> {
-    let showing = Arc::new(Showing {
-        certified: attested
-            .map(Attested::certified)
-            .transpose()
-            .map_err(Error::Credential)?,
-        asked: AtomicBool::new(false),
-    });
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
-    let mut config = rustls::ClientConfig::builder_with_provider(provider)
-        .with_safe_default_protocol_versions()
-        .map_err(|error| Error::InvalidOption(format!("TLS: {error}")))?
-        .with_root_certificates(roots.store()?)
-        .with_client_cert_resolver(Arc::clone(&showing) as Arc<dyn ResolvesClientCert>);
-    config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
-    let host = host.trim_start_matches('[').trim_end_matches(']');
-    let name = ServerName::try_from(host.to_owned())
-        .map_err(|error| Error::InvalidEndpoint(format!("{host}: {error}")))?;
-    let handshake = async {
-        let stream = tokio::net::TcpStream::connect((host, port)).await?;
-        tokio_rustls::TlsConnector::from(Arc::new(config))
-            .connect(name, stream)
-            .await
-            .map(drop)
-    };
-    let shaken = tokio::time::timeout(timeout, handshake).await;
+    let shaken = tokio::time::timeout(timeout, connect(config, host, port)).await;
+    if let Some(refusal) = expected.and_then(Expected::refusal) {
+        return Err(refusal);
+    }
     if showing.asked.load(Ordering::SeqCst) {
         return Ok(Listener::Mtls);
     }
     match shaken {
-        Ok(Ok(())) => Ok(Listener::Tls),
+        Ok(Ok(_)) => Ok(Listener::Tls),
         Ok(Err(error)) => Err(Refusal::client_failure(
             Refusal::CONNECT_FAILED,
             format!("the data plane could not be reached: {error}"),
