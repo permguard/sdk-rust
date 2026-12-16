@@ -7,7 +7,7 @@
 //! certificate on mTLS, over HTTP and gRPC.
 
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -105,6 +105,16 @@ impl Ca {
             key: key.serialize_pem(),
             der: certificate.der().to_vec(),
         }
+    }
+}
+
+/// A secret's file, readable by its owner alone, as the client reads one.
+fn write_private(path: &Path, bytes: &[u8]) {
+    std::fs::write(path, bytes).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).unwrap();
     }
 }
 
@@ -651,17 +661,16 @@ impl Lab {
         let issued = self.ca.issue(&[], Some(ORDERS), algorithm, expired);
         let (certificate, key) = (self.files.join("orders.pem"), self.files.join("orders.key"));
         std::fs::write(&certificate, &issued.pem).unwrap();
-        std::fs::write(&key, &issued.key).unwrap();
+        write_private(&key, issued.key.as_bytes());
         Credentials::from_files(certificate, key)
     }
 
     fn access_key(&self) -> Credentials {
         let file = self.files.join("billing.key");
-        std::fs::write(
+        write_private(
             &file,
-            format!("access_key: {ACCESS_KEY}\nsecret_key: {SECRET_KEY}\n"),
-        )
-        .unwrap();
+            format!("access_key: {ACCESS_KEY}\nsecret_key: {SECRET_KEY}\n").as_bytes(),
+        );
         Credentials::from_secret_key_file(file)
     }
 
@@ -959,7 +968,7 @@ async fn sec_020_a_rotated_certificate_gets_a_new_token_and_a_new_connection() {
     let other = lab
         .ca
         .issue(&[], Some(ORDERS), &rcgen::PKCS_ECDSA_P256_SHA256, false);
-    std::fs::write(lab.files.join("orders.key"), &other.key).unwrap();
+    write_private(&lab.files.join("orders.key"), other.key.as_bytes());
     assert!(client.evaluate(&ask()).await.unwrap().decision);
     assert_eq!(
         lab.issued().len(),
@@ -1060,10 +1069,10 @@ async fn a_resource_outside_the_platforms_partition_is_refused() {
             .with_credentials(lab.attestation(&rcgen::PKCS_ECDSA_P256_SHA256, false)),
     )
     .unwrap();
-    assert_eq!(
-        refusal(client.evaluate(&ask()).await.unwrap_err()).code,
-        Refusal::INVALID_ARGUMENT
-    );
+    assert!(matches!(
+        client.evaluate(&ask()).await.unwrap_err(),
+        Error::InvalidOption(_)
+    ));
     assert!(lab.issued().is_empty());
 }
 
@@ -1189,4 +1198,50 @@ fn expecting_an_identifier_needs_the_credentials_resource() {
         ),
         Err(Error::InvalidOption(_))
     ));
+}
+
+/// The key is the identity (SEC-015): a secret key file or a private key that anybody but its
+/// owner may read is refused, with the Permguard CLI's rule and words; so is one the path reaches
+/// through a link, and one of another user. A file of root's its group may only read passes.
+#[cfg(unix)]
+#[test]
+fn sec_015_a_secret_file_others_may_read_is_refused() {
+    use crate::credentials::{read_secret, secret_file_refusal};
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let files = directory("secret");
+    let key = files.join("billing.key");
+    write_private(&key, b"access_key: pgak_x\nsecret_key: pgsk_y\n");
+    assert!(read_secret(&key, "the secret key file").is_ok());
+    for mode in [0o640, 0o604, 0o644] {
+        std::fs::set_permissions(&key, std::fs::Permissions::from_mode(mode)).unwrap();
+        let refused = read_secret(&key, "the secret key file")
+            .unwrap_err()
+            .to_string();
+        assert!(
+            refused.contains("may be read by others than its owner: chmod 600 it"),
+            "{refused}"
+        );
+    }
+    std::fs::set_permissions(&key, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let link = files.join("linked.key");
+    std::os::unix::fs::symlink(&key, &link).unwrap();
+    let refused = read_secret(&link, "the private key")
+        .unwrap_err()
+        .to_string();
+    assert!(
+        refused.contains("is a link: name the file itself"),
+        "{refused}"
+    );
+    let _ = std::fs::remove_dir_all(&files);
+
+    const READER: u32 = 1000;
+    assert_eq!(secret_file_refusal(0, 0o100_440, READER, true), None);
+    assert_eq!(secret_file_refusal(0, 0o100_400, READER, false), None);
+    assert!(secret_file_refusal(0, 0o100_460, READER, false).is_some());
+    assert!(secret_file_refusal(0, 0o100_444, READER, false).is_some());
+    assert_eq!(
+        secret_file_refusal(1001, 0o100_400, READER, false),
+        Some("belongs to another user")
+    );
 }

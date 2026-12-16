@@ -37,6 +37,9 @@ impl Refusal {
     pub const TIMEOUT: &'static str = "timeout";
     /// A call that could not reach the server, or whose answer never arrived.
     pub const CONNECT_FAILED: &'static str = "connect_failed";
+    /// An answer that does not read as the contract's: a Data Plane's answer, the Platform Plane's
+    /// document or the Authority Plane's token answer (`client.MALFORMED_RESPONSE`).
+    pub const MALFORMED_RESPONSE: &'static str = "malformed_response";
     /// An answer that is not the contract's, with its HTTP status.
     pub const HTTP_STATUS: &'static str = "http_status";
     /// A text that is not an identifier, a prefix, a reference or a resource in its canonical form.
@@ -62,6 +65,11 @@ impl Refusal {
             http_status: None,
             grpc_status: None,
         }
+    }
+
+    /// An answer that does not read as the contract's: class `unavailable`, `malformed_response`.
+    pub(crate) fn malformed(message: String) -> Self {
+        Self::client_failure(Self::MALFORMED_RESPONSE, message)
     }
 
     pub(crate) fn validation(code: &str, message: String) -> Self {

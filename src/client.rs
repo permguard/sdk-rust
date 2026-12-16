@@ -40,7 +40,7 @@ pub struct ClientOptions {
     /// credential sends.
     pub headers: BTreeMap<String, String>,
     /// A PEM file of the authorities every server is checked against, the Data Plane, the
-    /// Platform Plane and the Authority Plane alike; the webpki roots when none is given.
+    /// Platform Plane and the Authority Plane alike; the system's authorities when none is given.
     pub ca_file: Option<PathBuf>,
     /// The identifier of the Data Plane the endpoint reaches: the destination of every token.
     pub resource: Option<String>,
@@ -681,15 +681,17 @@ pub(crate) async fn decode_http<T: serde::de::DeserializeOwned>(
         .content_length()
         .is_some_and(|length| length > MAXIMUM_RESPONSE_BYTES as u64)
     {
-        return Err(Error::InvalidValue(format!(
-            "HTTP response exceeds {MAXIMUM_RESPONSE_BYTES} bytes"
-        )));
+        return Err(Refusal::malformed(format!(
+            "the answer exceeds {MAXIMUM_RESPONSE_BYTES} bytes"
+        ))
+        .into());
     }
     let bytes = response.bytes().await.map_err(http_failure)?;
     if bytes.len() > MAXIMUM_RESPONSE_BYTES {
-        return Err(Error::InvalidValue(format!(
-            "HTTP response exceeds {MAXIMUM_RESPONSE_BYTES} bytes"
-        )));
+        return Err(Refusal::malformed(format!(
+            "the answer exceeds {MAXIMUM_RESPONSE_BYTES} bytes"
+        ))
+        .into());
     }
     if !status.is_success() {
         let mut refusal = serde_json::from_slice::<Refusal>(&bytes).unwrap_or_else(|_| Refusal {
@@ -714,7 +716,8 @@ pub(crate) async fn decode_http<T: serde::de::DeserializeOwned>(
         refusal.http_status = Some(status.as_u16());
         return Err(refusal.into());
     }
-    Ok(serde_json::from_slice(&bytes)?)
+    serde_json::from_slice(&bytes)
+        .map_err(|error| Refusal::malformed(format!("the answer does not read: {error}")).into())
 }
 
 /// A call that failed in the client, said as over gRPC and in every Permguard SDK (BUG-0284).

@@ -34,24 +34,18 @@ pub(crate) enum Listener {
 }
 
 /// The authorities a client checks every server against: the PEM certificates given, or, when
-/// none is, the webpki roots.
-#[derive(Debug, Clone, Default)]
+/// none is, the system's trusted authorities, as every Permguard SDK trusts by default.
+#[derive(Debug, Clone)]
 pub(crate) struct Roots {
-    pem: Vec<Vec<u8>>,
+    certificates: Vec<CertificateDer<'static>>,
 }
 
 impl Roots {
-    /// The authorities of `pem`, each a PEM text of one or more certificates.
+    /// The authorities of `pem`, each a PEM text of one or more certificates; the system's when
+    /// `pem` is empty.
     pub(crate) fn of(pem: Vec<Vec<u8>>) -> Result<Self, Error> {
-        let roots = Self { pem };
-        roots.store()?;
-        Ok(roots)
-    }
-
-    /// The certificates given, in DER.
-    fn certificates(&self) -> Result<Vec<CertificateDer<'static>>, Error> {
         let mut certificates = Vec::new();
-        for pem in &self.pem {
+        for pem in &pem {
             let read = CertificateDer::pem_slice_iter(pem)
                 .collect::<Result<Vec<_>, _>>()
                 .map_err(|_| {
@@ -64,20 +58,29 @@ impl Roots {
             }
             certificates.extend(read);
         }
-        Ok(certificates)
+        if pem.is_empty() {
+            // The platform's store: a certificate it holds that does not read is skipped, as
+            // every TLS client of the platform skips it; a store with none at all is refused.
+            certificates = rustls_native_certs::load_native_certs().certs;
+            if certificates.is_empty() {
+                return Err(Error::InvalidOption(
+                    "the system holds no trusted authority: name the CA file with with_ca_file"
+                        .to_owned(),
+                ));
+            }
+        }
+        let roots = Self { certificates };
+        roots.store()?;
+        Ok(roots)
     }
 
     fn store(&self) -> Result<RootCertStore, Error> {
-        if self.pem.is_empty() {
-            return Ok(RootCertStore {
-                roots: webpki_roots::TLS_SERVER_ROOTS.to_vec(),
-            });
-        }
         let mut store = RootCertStore::empty();
-        for certificate in self.certificates()? {
-            store
-                .add(certificate)
-                .map_err(|error| Error::InvalidOption(format!("a CA certificate: {error}")))?;
+        let (added, _) = store.add_parsable_certificates(self.certificates.iter().cloned());
+        if added == 0 {
+            return Err(Error::InvalidOption(
+                "no CA certificate is usable as a trust anchor".to_owned(),
+            ));
         }
         Ok(store)
     }
@@ -93,11 +96,10 @@ impl Roots {
             .timeout(timeout)
             .redirect(reqwest::redirect::Policy::none())
             // The client connects to each Plane itself: no proxy of the environment.
-            .no_proxy();
-        if !self.pem.is_empty() {
-            builder = builder.tls_built_in_root_certs(false);
-            for certificate in self.certificates()? {
-                let certificate = reqwest::Certificate::from_der(certificate.as_ref())?;
+            .no_proxy()
+            .tls_built_in_root_certs(false);
+        for certificate in &self.certificates {
+            if let Ok(certificate) = reqwest::Certificate::from_der(certificate.as_ref()) {
                 builder = builder.add_root_certificate(certificate);
             }
         }

@@ -405,8 +405,8 @@ impl proto::policy_decision_point_server::PolicyDecisionPoint for TokenPdp {
 }
 
 /// BUG-0275: `grpcs://` is TLS: a PDP whose certificate chains to the CA the options name is
-/// reached, and a given token travels to it as a bearer; without a CA the webpki roots are used,
-/// so a private CA is refused at the handshake rather than never attempted. A credential is never
+/// reached, and a given token travels to it as a bearer; without a CA the system's authorities
+/// are used, so a private CA is refused at the handshake rather than never attempted. A credential is never
 /// a static header, and never crosses a plaintext endpoint.
 #[tokio::test]
 async fn grpcs_completes_a_tls_handshake_and_carries_the_given_token() {
@@ -448,7 +448,7 @@ async fn grpcs_completes_a_tls_handshake_and_carries_the_given_token() {
         Some(format!("Bearer {given}"))
     );
 
-    // The webpki roots do not hold the private CA: refused at the handshake.
+    // The system's authorities do not hold the private CA: refused at the handshake.
     let refused = Client::new(&endpoint)
         .unwrap()
         .evaluate(&sample_request())
@@ -616,4 +616,29 @@ async fn a_peer_that_closes_or_speaks_no_tls_is_the_same_refusal_on_both_transpo
             "{refusal:?}"
         );
     }
+}
+
+/// An answer that does not read as the contract's is `malformed_response`, class `unavailable`,
+/// as in every Permguard SDK.
+#[tokio::test]
+async fn an_answer_that_does_not_read_is_a_malformed_response() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let router = Router::new().route(
+        "/access/v1/evaluation",
+        post(|| async { "not the contract's answer" }),
+    );
+    let http = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let client = Client::new(format!("http://127.0.0.1:{}", address.port())).unwrap();
+    let Error::Refusal(refusal) = client.evaluate(&sample_request()).await.unwrap_err() else {
+        panic!("a malformed answer is a refusal");
+    };
+    assert_eq!(
+        (refusal.error_class.as_str(), refusal.code.as_str()),
+        (
+            crate::Refusal::UNAVAILABLE,
+            crate::Refusal::MALFORMED_RESPONSE
+        )
+    );
+    http.abort();
 }

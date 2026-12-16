@@ -198,7 +198,12 @@ impl Auth {
         let read = match &self.credential {
             Credential::AccessKey(_) | Credential::Token(_) => return Ok(None),
             Credential::Certificate { certificate, key } => read(certificate)
-                .and_then(|chain_pem| Ok((chain_pem, Zeroizing::new(read(key)?))))
+                .and_then(|chain_pem| {
+                    Ok((
+                        chain_pem,
+                        crate::credentials::read_secret(key, "the private key")?,
+                    ))
+                })
                 .map(|(chain_pem, key_pem)| {
                     (chain_pem, key_pem, certificate.display().to_string())
                 }),
@@ -416,7 +421,11 @@ impl Auth {
             }
             break bytes;
         };
-        let answer: TokenAnswer = serde_json::from_slice(&response)?;
+        let answer: TokenAnswer = serde_json::from_slice(&response).map_err(|error| {
+            Refusal::malformed(format!(
+                "the Authority Plane's token answer does not read: {error}"
+            ))
+        })?;
         self.check(&answer, &authority, profile, attested, proof_key)?;
         let ends = attested.map_or(u64::MAX, |attested| attested.not_after);
         Ok(Issued {
@@ -515,10 +524,9 @@ impl Auth {
             .map_err(crate::client::http_failure)?;
         let document: Platform = crate::client::decode_http(response).await?;
         let wrong = |why: String| {
-            Error::Refusal(Refusal::validation(
-                Refusal::INVALID_ARGUMENT,
-                format!("the Platform Plane at {platform}: {why}"),
-            ))
+            Error::Refusal(Refusal::malformed(format!(
+                "the Platform Plane's document at {platform}: {why}"
+            )))
         };
         if document.version != 1 {
             return Err(wrong(format!(
@@ -540,8 +548,9 @@ impl Auth {
         if self.resource.org() != document.org
             || self.resource.partition().to_string() != document.partition
         {
-            return Err(wrong(format!(
-                "{} is not of its partition, {}/{}",
+            return Err(Error::InvalidOption(format!(
+                "the resource {} is not of the Platform Plane's partition, {}/{}: its tokens \
+                 would be asked of another installation",
                 self.resource, document.org, document.partition
             )));
         }

@@ -30,6 +30,7 @@ fn the_sdks_codes_are_the_registrys() {
         (Refusal::IDENTITY_MISMATCH, Some(Refusal::CONFLICT)),
         (Refusal::INVALID_ARGUMENT, Some(Refusal::VALIDATION)),
         (Refusal::INVALID_SELECTOR, Some(Refusal::VALIDATION)),
+        (Refusal::MALFORMED_RESPONSE, Some(Refusal::UNAVAILABLE)),
         (Refusal::HTTP_STATUS, None),
         (Refusal::UNAUTHENTICATED, None),
         (Refusal::USE_DPOP_NONCE, None),
