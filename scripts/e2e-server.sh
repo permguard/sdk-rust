@@ -31,7 +31,7 @@ OFFSET="$offset" WORK="$work" perl -pe \
 perl -0pi -e 's{^(dataPlane:\n.*?)(?=^  mirrors:)}{
   my $block = $1;
   $block =~ s{tls/server\.(pem|key)}{tls/data-plane.$1}g;
-  $block =~ s{^(\s+)addr: 127\.0\.0\.1:(\d+)\n}{$1addr: 127.0.0.1:$2\n$1public_url: "https://localhost:$2"\n}gm;
+  $block =~ s{^(\s+)addr: 127\.0\.0\.1:(\d+)\n(?!\s+public_url)}{$1addr: 127.0.0.1:$2\n$1public_url: "https://localhost:$2"\n}gm;
   $block
 }gsme' "$work/config.yml"
 echo "$mode" > "$work/mode"

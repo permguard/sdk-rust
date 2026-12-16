@@ -86,6 +86,7 @@ A ledger whose manifest declares other profiles is asked with the profile's name
 | Field                                | What it says                                                            |
 | ------------------------------------ | ----------------------------------------------------------------------- |
 | `EvaluateRequest::new(zone, ledger)` | the ledger whose policies decide, in its zone                           |
+| `tenant`                             | the tenant the zone belongs to; `application` when `None`               |
 | `profile`                            | the profile of the ledger's manifest that selects the partitions to run |
 | `subject`                            | who asks: a type and an id, with optional `properties`                  |
 | `resource`                           | what is acted on: a type and an id, with optional `properties`          |

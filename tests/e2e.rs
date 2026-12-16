@@ -114,6 +114,22 @@ async fn against_a_real_permguard() {
             "{name}: an unknown ledger, {code}"
         );
 
+        // The tenant beside the zone: `application`, the zone's own, decides as when left out;
+        // another tenant holds no such zone, so the request is refused, never decided.
+        let mut named = ask("alice");
+        named.tenant = Some("application".to_owned());
+        assert!(
+            client.evaluate(&named).await.unwrap().decision,
+            "{name}: alice reads, the tenant named"
+        );
+        let mut elsewhere = ask("alice");
+        elsewhere.tenant = Some("0198f2aa-0000-7000-8000-000000000077".to_owned());
+        let code = refusal_code(client.evaluate(&elsewhere).await.unwrap_err());
+        assert!(
+            matches!(code.as_str(), "ledger_not_served" | "forbidden"),
+            "{name}: a zone of another tenant, {code}"
+        );
+
         // A signed response is addressed to an authenticated caller: this one is.
         let mut signed = ask("alice");
         signed.request_nonce = Some("ZTJlLW5vbmNlLTE2LWJ5dGVz".to_owned());

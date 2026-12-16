@@ -109,6 +109,10 @@ fn is_unspecified(value: &EvaluationsSemantic) -> bool {
 /// Request payload for the native PDP v1 interface.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct EvaluateRequest {
+    /// The tenant the zone belongs to: `administration`, `application` or a UUID in lower case;
+    /// `application` when `None`. The zone is looked for among that tenant's alone.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tenant: Option<String>,
     pub zone: String,
     pub ledger: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -140,6 +144,7 @@ impl EvaluateRequest {
     /// Creates the minimal request that names a policy store.
     pub fn new(zone: impl Into<String>, ledger: impl Into<String>) -> Self {
         Self {
+            tenant: None,
             zone: zone.into(),
             ledger: ledger.into(),
             profile: None,

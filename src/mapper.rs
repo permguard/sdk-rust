@@ -19,6 +19,7 @@ const MAXIMUM_EXACT_INTEGER: u64 = 9_007_199_254_740_992;
 
 pub(crate) fn request_to_proto(source: &EvaluateRequest) -> Result<proto::EvaluateRequest, Error> {
     Ok(proto::EvaluateRequest {
+        tenant: source.tenant.clone().unwrap_or_default(),
         zone: source.zone.clone(),
         ledger: source.ledger.clone(),
         // A set profile or nonce is sent even when empty, as over HTTP: the plane refuses an empty

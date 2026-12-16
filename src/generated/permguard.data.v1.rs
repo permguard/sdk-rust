@@ -132,6 +132,12 @@ pub struct EvaluateRequest {
     /// unsigned.
     #[prost(string, optional, tag = "14")]
     pub request_nonce: ::core::option::Option<::prost::alloc::string::String>,
+    /// The tenant the zone belongs to: `administration`, `application` or a UUID
+    /// in lower case; `application` when empty. The zone and the ledger are
+    /// looked for among that tenant's alone: one of another tenant is, to this
+    /// request, one the plane does not serve.
+    #[prost(string, tag = "15")]
+    pub tenant: ::prost::alloc::string::String,
 }
 /// The two audiences of one reason.
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]

@@ -483,6 +483,25 @@ async fn grpcs_completes_a_tls_handshake_and_carries_the_given_token() {
 
 /// BUG-0306, BUG-0307: 2^53 crosses gRPC, as the server takes it; an integer past it is the
 /// `Error::Refusal` the server answers over HTTP, class `validation`, code `value_unrepresentable`.
+/// The tenant beside the zone goes on both transports as written, and is left out when absent.
+#[test]
+fn the_tenant_beside_the_zone_is_sent_on_both_transports() {
+    const TENANT: &str = "0198f2aa-0000-7000-8000-000000000077";
+    let mut named = sample_request();
+    named.tenant = Some(TENANT.to_owned());
+    assert_eq!(
+        serde_json::to_value(&named).unwrap()["tenant"],
+        json!(TENANT)
+    );
+    assert_eq!(
+        crate::mapper::request_to_proto(&named).unwrap().tenant,
+        TENANT
+    );
+    let left = sample_request();
+    assert!(serde_json::to_value(&left).unwrap().get("tenant").is_none());
+    assert_eq!(crate::mapper::request_to_proto(&left).unwrap().tenant, "");
+}
+
 #[test]
 fn grpc_values_follow_the_servers_rule() {
     let ask = |value: serde_json::Value| {
