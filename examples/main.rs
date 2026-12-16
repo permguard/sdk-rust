@@ -1,15 +1,28 @@
 // Copyright (c) 2022 Nitro Agility S.r.l.
 // SPDX-License-Identifier: Apache-2.0
 
-use permguard::{Action, Client, Entity, EvaluateRequest};
+//! `cargo run --example main -- <endpoint> [<data plane identifier>]`: with an identifier, the
+//! client signs in with the credential the environment names and asks its own tokens for that
+//! Data Plane; without one, it asks a development Data Plane that answers anyone.
+
+use permguard::{Action, Client, ClientOptions, Credentials, Entity, EvaluateRequest};
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let endpoint = std::env::args()
-        .nth(1)
+    let mut args = std::env::args().skip(1);
+    let endpoint = args
+        .next()
         .or_else(|| std::env::var("PERMGUARD_PDP_URL").ok())
         .unwrap_or_else(|| "grpc://localhost:7443".to_owned());
-    let client = Client::new(endpoint)?;
+    let client = match args.next() {
+        // PERMGUARD_PLATFORM_ENDPOINT, and one of PERMGUARD_SECRET_KEY_FILE,
+        // PERMGUARD_TLS_CERT_FILE with PERMGUARD_TLS_KEY_FILE, or SPIFFE_ENDPOINT_SOCKET.
+        Some(resource) => Client::with_options(
+            endpoint,
+            ClientOptions::default().with_credentials(resource, Credentials::from_env()?),
+        )?,
+        None => Client::new(endpoint)?,
+    };
 
     let mut request = EvaluateRequest::new("acme", "main-ledger");
     request.subject = Some(Entity::new("User", "alice"));

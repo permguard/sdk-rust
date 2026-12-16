@@ -16,8 +16,8 @@ use tonic::{Request, Response, Status};
 
 use crate::proto;
 use crate::{
-    Action, Client, ClientOptions, Entity, Error, EvaluateRequest, Evaluation, EvaluationOptions,
-    EvaluationsSemantic,
+    Action, Client, ClientOptions, Credentials, Entity, Error, EvaluateRequest, Evaluation,
+    EvaluationOptions, EvaluationsSemantic,
 };
 
 #[derive(Clone, Default)]
@@ -405,12 +405,12 @@ impl proto::policy_decision_point_server::PolicyDecisionPoint for TokenPdp {
 }
 
 /// BUG-0275: `grpcs://` is TLS: a PDP whose certificate chains to the CA the options name is
-/// reached, and a bearer token travels to it; without a configuration the webpki roots are used,
-/// so a private CA is refused at the handshake rather than never attempted. TLS on `grpc://` is
-/// refused when the client is built.
+/// reached, and a given token travels to it as a bearer; without a CA the webpki roots are used,
+/// so a private CA is refused at the handshake rather than never attempted. A credential is never
+/// a static header, and never crosses a plaintext endpoint.
 #[tokio::test]
-async fn grpcs_completes_a_tls_handshake_and_carries_the_bearer_token() {
-    use tonic::transport::{Certificate, ClientTlsConfig, Identity, ServerTlsConfig};
+async fn grpcs_completes_a_tls_handshake_and_carries_the_given_token() {
+    use tonic::transport::{Identity, ServerTlsConfig};
 
     let rcgen::CertifiedKey { cert, signing_key } =
         rcgen::generate_simple_self_signed(vec!["localhost".to_owned()]).unwrap();
@@ -431,19 +431,22 @@ async fn grpcs_completes_a_tls_handshake_and_carries_the_bearer_token() {
     });
 
     let endpoint = format!("grpcs://localhost:{}", address.port());
+    let given = crate::auth_tests::access_token(&json!({ "aud": crate::auth_tests::DATA_PLANE }));
     let client = Client::with_options(
         &endpoint,
         ClientOptions::default()
-            .with_grpc_tls(
-                ClientTlsConfig::new()
-                    .ca_certificate(Certificate::from_pem(cert.pem()))
-                    .domain_name("localhost"),
-            )
-            .with_header("authorization", "Bearer t1"),
+            .with_ca_certificate(cert.pem())
+            .with_credentials(
+                crate::auth_tests::DATA_PLANE,
+                Credentials::token(given.clone()),
+            ),
     )
     .unwrap();
     assert!(client.evaluate(&sample_request()).await.unwrap().decision);
-    assert_eq!(token.lock().unwrap().as_deref(), Some("Bearer t1"));
+    assert_eq!(
+        token.lock().unwrap().clone(),
+        Some(format!("Bearer {given}"))
+    );
 
     // The webpki roots do not hold the private CA: refused at the handshake.
     let refused = Client::new(&endpoint)
@@ -455,11 +458,21 @@ async fn grpcs_completes_a_tls_handshake_and_carries_the_bearer_token() {
         !refused.to_string().contains("without TLS enabled"),
         "{refused}"
     );
-    // TLS asked of a plaintext endpoint is a configuration mistake.
+    // A credential is never a static header, and never crosses a plaintext endpoint.
+    for header in ["authorization", "DPoP"] {
+        assert!(matches!(
+            Client::with_options(
+                &endpoint,
+                ClientOptions::default().with_header(header, "Bearer t1"),
+            ),
+            Err(Error::InvalidOption(_))
+        ));
+    }
     assert!(matches!(
         Client::with_options(
             format!("grpc://localhost:{}", address.port()),
-            ClientOptions::default().with_grpc_tls(ClientTlsConfig::new()),
+            ClientOptions::default()
+                .with_credentials(crate::auth_tests::DATA_PLANE, Credentials::token(given)),
         ),
         Err(Error::InvalidOption(_))
     ));
@@ -510,7 +523,7 @@ async fn a_timeout_and_an_unreachable_plane_are_the_same_refusal_on_both_transpo
     for scheme in ["http", "grpc"] {
         for (port, code) in [
             (held, crate::Refusal::TIMEOUT),
-            (gone, crate::Refusal::UNREACHABLE),
+            (gone, crate::Refusal::CONNECT_FAILED),
         ] {
             let client = Client::with_options(
                 format!("{scheme}://127.0.0.1:{port}"),
@@ -596,7 +609,7 @@ async fn a_peer_that_closes_or_speaks_no_tls_is_the_same_refusal_on_both_transpo
             (
                 endpoint.as_str(),
                 crate::Refusal::UNAVAILABLE,
-                crate::Refusal::UNREACHABLE
+                crate::Refusal::CONNECT_FAILED
             ),
             "{refusal:?}"
         );

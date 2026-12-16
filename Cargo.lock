@@ -825,18 +825,28 @@ name = "permguard"
 version = "0.0.0"
 dependencies = [
  "axum",
+ "base64",
+ "http",
+ "hyper-util",
  "prost",
  "prost-types",
  "rcgen",
  "reqwest",
+ "ring",
+ "rustls",
  "serde",
  "serde_json",
  "thiserror",
  "tokio",
+ "tokio-rustls",
  "tokio-stream",
  "tonic",
  "tonic-prost",
  "tonic-prost-build",
+ "tower",
+ "webpki-roots",
+ "x509-parser",
+ "zeroize",
 ]
 
 [[package]]
@@ -1144,6 +1154,7 @@ dependencies = [
  "base64",
  "bytes",
  "futures-core",
+ "h2",
  "http",
  "http-body",
  "http-body-util",

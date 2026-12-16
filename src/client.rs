@@ -2,21 +2,31 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use std::collections::BTreeMap;
+use std::future::Future;
+use std::sync::Arc;
 use std::time::Duration;
 
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
+use tokio::sync::Mutex;
 use tonic::metadata::{Ascii, MetadataKey, MetadataValue};
-use tonic::transport::{Channel, ClientTlsConfig, Endpoint};
+use tonic::transport::{Channel, Endpoint};
 
+use crate::auth::Auth;
+use crate::credentials::{Attested, Credentials};
 use crate::error::{Error, Refusal};
 use crate::mapper::{configuration_from_proto, request_to_proto, response_from_proto};
 use crate::model::{Configuration, EvaluateRequest, EvaluateResponse};
 use crate::proto;
+use crate::proto::policy_decision_point_client::PolicyDecisionPointClient;
+use crate::tls::{Listener, Roots};
 
 const EVALUATION_PATH: &str = "/access/v1/evaluation";
 const EVALUATIONS_PATH: &str = "/access/v1/evaluations";
 const CONFIGURATION_PATH: &str = "/.well-known/permguard-pdp-v1-configuration";
+const GRPC_SERVICE: &str = "/permguard.data.v1.PolicyDecisionPoint";
 const MAXIMUM_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
+/// The headers a credential sends: never a static header beside it.
+const CREDENTIAL_HEADERS: [&str; 2] = ["authorization", "dpop"];
 
 type GrpcHeader = (MetadataKey<Ascii>, MetadataValue<Ascii>);
 
@@ -25,13 +35,16 @@ type GrpcHeader = (MetadataKey<Ascii>, MetadataValue<Ascii>);
 pub struct ClientOptions {
     /// Per-call timeout.
     pub timeout: Duration,
-    /// Static HTTP headers or ASCII gRPC metadata.
+    /// Static HTTP headers or ASCII gRPC metadata; never `authorization` or `dpop`, which only a
+    /// credential sends.
     pub headers: BTreeMap<String, String>,
-    /// Optional preconfigured client used for HTTP endpoints.
-    pub http_client: Option<reqwest::Client>,
-    /// The TLS configuration of a `grpcs://` endpoint: a CA, a server name, a client identity.
-    /// Without it, `grpcs://` verifies the server against the webpki roots.
-    pub grpc_tls: Option<ClientTlsConfig>,
+    /// The PEM certificates of the authorities every server is checked against, the Data Plane,
+    /// the Platform Plane and the Authority Plane alike; the webpki roots when none is given.
+    pub ca_certificates: Vec<Vec<u8>>,
+    /// The credential, and the identifier of the Data Plane its tokens are asked for.
+    pub credentials: Option<(Credentials, String)>,
+    /// The Platform Plane's address; `PERMGUARD_PLATFORM_ENDPOINT` when unset.
+    pub platform_endpoint: Option<String>,
 }
 
 impl Default for ClientOptions {
@@ -39,8 +52,9 @@ impl Default for ClientOptions {
         Self {
             timeout: Duration::from_secs(5),
             headers: BTreeMap::new(),
-            http_client: None,
-            grpc_tls: None,
+            ca_certificates: Vec::new(),
+            credentials: None,
+            platform_endpoint: None,
         }
     }
 }
@@ -60,114 +74,167 @@ impl ClientOptions {
         self
     }
 
-    /// Supplies a preconfigured reqwest client for an HTTP endpoint.
+    /// Trusts the authority whose PEM certificate is `pem`, and only the authorities given, for
+    /// every server the client reaches.
     #[must_use]
-    pub fn with_http_client(mut self, client: reqwest::Client) -> Self {
-        self.http_client = Some(client);
+    pub fn with_ca_certificate(mut self, pem: impl Into<Vec<u8>>) -> Self {
+        self.ca_certificates.push(pem.into());
         self
     }
 
-    /// Supplies the TLS configuration of a `grpcs://` endpoint: a private CA
-    /// (`ca_certificate`), the name to verify (`domain_name`), a client identity (`identity`).
+    /// Signs in with `credentials`, asking its tokens for `resource`, the identifier of the Data
+    /// Plane the endpoint reaches: `permguard://{org}/{partition}/{region}/data-plane/{name}`.
+    /// The client never takes it from what the server says.
     #[must_use]
-    pub fn with_grpc_tls(mut self, tls: ClientTlsConfig) -> Self {
-        self.grpc_tls = Some(tls);
+    pub fn with_credentials(
+        mut self,
+        resource: impl Into<String>,
+        credentials: Credentials,
+    ) -> Self {
+        self.credentials = Some((credentials, resource.into()));
+        self
+    }
+
+    /// The Platform Plane's address, where the client reads which Authority Plane gives its
+    /// tokens; `PERMGUARD_PLATFORM_ENDPOINT` when unset.
+    #[must_use]
+    pub fn with_platform_endpoint(mut self, url: impl Into<String>) -> Self {
+        self.platform_endpoint = Some(url.into());
         self
     }
 }
 
-#[derive(Clone)]
+/// Where the client sends its calls.
+#[derive(Debug)]
+struct Target {
+    grpc: bool,
+    secure: bool,
+    host: String,
+    port: u16,
+    /// The host and port as the endpoint names them.
+    authority: String,
+}
+
+/// One connection's worth of state: the transport showing one attestation, the listener profile
+/// its handshake told, and the nonce the Plane last gave.
+struct Session {
+    attested: Option<Arc<Attested>>,
+    listener: Listener,
+    transport: Transport,
+    nonce: std::sync::Mutex<Option<String>>,
+}
+
+impl Session {
+    fn nonce(&self) -> Option<String> {
+        self.nonce
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Keeps the nonce the Plane gave: `true` when it is a new one.
+    fn given(&self, nonce: Option<&str>) -> bool {
+        let Some(nonce) = nonce else {
+            return false;
+        };
+        let mut held = self
+            .nonce
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let new = held.as_deref() != Some(nonce);
+        *held = Some(nonce.to_owned());
+        new
+    }
+}
+
 enum Transport {
     Http {
         base: String,
         client: reqwest::Client,
-        headers: HeaderMap,
     },
     Grpc {
         channel: Channel,
-        headers: Vec<GrpcHeader>,
     },
+}
+
+struct Inner {
+    target: Target,
+    timeout: Duration,
+    http_headers: HeaderMap,
+    grpc_headers: Vec<GrpcHeader>,
+    roots: Roots,
+    auth: Option<Auth>,
+    session: Mutex<Option<Arc<Session>>>,
 }
 
 /// Client for the native, stateless Permguard PDP v1 interface.
 #[derive(Clone)]
 pub struct Client {
-    transport: Transport,
-    timeout: Duration,
+    inner: Arc<Inner>,
+}
+
+impl std::fmt::Debug for Client {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Client")
+            .field("target", &self.inner.target)
+            .field("auth", &self.inner.auth)
+            .finish_non_exhaustive()
+    }
 }
 
 impl Client {
-    /// Creates a client. `http(s)://` selects JSON; `grpc(s)://` selects gRPC.
+    /// Creates a client without a credential. `http(s)://` selects JSON; `grpc(s)://` selects gRPC.
     pub fn new(endpoint: impl AsRef<str>) -> Result<Self, Error> {
         Self::with_options(endpoint, ClientOptions::default())
     }
 
-    /// Creates a client with transport options.
+    /// Creates a client with transport options and, optionally, a credential.
     pub fn with_options(endpoint: impl AsRef<str>, options: ClientOptions) -> Result<Self, Error> {
-        if options.timeout.is_zero() {
+        let timeout = options.timeout;
+        if timeout.is_zero() {
             return Err(Error::InvalidOption(
                 "timeout must be greater than zero".to_owned(),
             ));
         }
-
-        let parsed = reqwest::Url::parse(endpoint.as_ref())
-            .map_err(|error| Error::InvalidEndpoint(error.to_string()))?;
-        if parsed.host_str().is_none() {
-            return Err(Error::InvalidEndpoint("host is required".to_owned()));
-        }
-        if !matches!(parsed.path(), "" | "/")
-            || parsed.query().is_some()
-            || parsed.fragment().is_some()
+        let target = target(endpoint.as_ref())?;
+        if let Some(name) = options
+            .headers
+            .keys()
+            .find(|name| CREDENTIAL_HEADERS.contains(&name.to_ascii_lowercase().as_str()))
         {
-            return Err(Error::InvalidEndpoint(
-                "path, query, and fragment are not allowed".to_owned(),
-            ));
+            return Err(Error::InvalidOption(format!(
+                "{name} is a credential's header: give the credential with with_credentials"
+            )));
         }
-        if !parsed.username().is_empty() || parsed.password().is_some() {
-            return Err(Error::InvalidEndpoint(
-                "embedded credentials are not allowed".to_owned(),
-            ));
-        }
-
-        let transport = match parsed.scheme() {
-            "http" | "https" => Transport::Http {
-                base: format!("{}://{}", parsed.scheme(), authority(&parsed)?),
-                client: options.http_client.unwrap_or_default(),
-                headers: http_headers(&options.headers)?,
-            },
-            "grpc" | "grpcs" => {
-                let secure = parsed.scheme() == "grpcs";
-                let scheme = if secure { "https" } else { "http" };
-                let address = format!("{scheme}://{}", authority(&parsed)?);
-                let endpoint = Endpoint::from_shared(address)?;
-                // `grpcs://` is TLS: the configuration given, or the webpki roots.
-                let endpoint = match (secure, options.grpc_tls) {
-                    (true, tls) => endpoint.tls_config(
-                        tls.unwrap_or_else(|| ClientTlsConfig::new().with_webpki_roots()),
-                    )?,
-                    (false, None) => endpoint,
-                    (false, Some(_)) => {
-                        return Err(Error::InvalidOption(
-                            "a gRPC TLS configuration needs a grpcs:// endpoint".to_owned(),
-                        ));
-                    }
-                };
-                let channel = endpoint.connect_lazy();
-                Transport::Grpc {
-                    channel,
-                    headers: grpc_headers(&options.headers)?,
+        let roots = Roots::of(options.ca_certificates)?;
+        let auth = match options.credentials {
+            Some((credentials, resource)) => {
+                if !target.secure {
+                    return Err(Error::InvalidOption(
+                        "a credential is sent only over TLS: an https:// or grpcs:// endpoint"
+                            .to_owned(),
+                    ));
                 }
+                Some(Auth::new(
+                    credentials,
+                    &resource,
+                    options.platform_endpoint,
+                    roots.clone(),
+                    timeout,
+                )?)
             }
-            scheme => {
-                return Err(Error::InvalidEndpoint(format!(
-                    "unsupported scheme {scheme:?}"
-                )));
-            }
+            None => None,
         };
-
         Ok(Self {
-            transport,
-            timeout: options.timeout,
+            inner: Arc::new(Inner {
+                timeout,
+                http_headers: http_headers(&options.headers)?,
+                grpc_headers: grpc_headers(&options.headers)?,
+                target,
+                roots,
+                auth,
+                session: Mutex::new(None),
+            }),
         })
     }
 
@@ -189,40 +256,37 @@ impl Client {
         request: &EvaluateRequest,
         many: bool,
     ) -> Result<EvaluateResponse, Error> {
-        match &self.transport {
-            Transport::Http {
-                base,
-                client,
-                headers,
-            } => {
+        let session = self.session().await?;
+        match &session.transport {
+            Transport::Http { .. } => {
                 let path = if many {
                     EVALUATIONS_PATH
                 } else {
                     EVALUATION_PATH
                 };
-                let response = client
-                    .post(format!("{base}{path}"))
-                    .headers(headers.clone())
-                    .timeout(self.timeout)
-                    .json(request)
-                    .send()
-                    .await
-                    .map_err(http_failure)?;
+                let body = serde_json::to_vec(request)?;
+                let response = self
+                    .http(&session, reqwest::Method::POST, path, Some(body))
+                    .await?;
                 decode_http(response).await
             }
-            Transport::Grpc { channel, headers } => {
-                let mut client =
-                    proto::policy_decision_point_client::PolicyDecisionPointClient::new(
-                        channel.clone(),
-                    );
-                let request = grpc_request(request_to_proto(request)?, headers, self.timeout);
-                let response = if many {
-                    client.evaluate_many(request).await
-                } else {
-                    client.evaluate(request).await
-                }
-                .map_err(refusal_from_grpc)?
-                .into_inner();
+            Transport::Grpc { .. } => {
+                let body = request_to_proto(request)?;
+                let response =
+                    if many {
+                        self.grpc(&session, "EvaluateMany", body, |mut client, request| async move {
+                        client.evaluate_many(request).await
+                    })
+                    .await?
+                    } else {
+                        self.grpc(
+                            &session,
+                            "Evaluate",
+                            body,
+                            |mut client, request| async move { client.evaluate(request).await },
+                        )
+                        .await?
+                    };
                 Ok(response_from_proto(response))
             }
         }
@@ -230,49 +294,273 @@ impl Client {
 
     /// Returns the native PDP v1 discovery document.
     pub async fn get_configuration(&self) -> Result<Configuration, Error> {
-        match &self.transport {
-            Transport::Http {
-                base,
-                client,
-                headers,
-            } => {
-                let response = client
-                    .get(format!("{base}{CONFIGURATION_PATH}"))
-                    .headers(headers.clone())
-                    .timeout(self.timeout)
-                    .send()
-                    .await
-                    .map_err(http_failure)?;
+        let session = self.session().await?;
+        match &session.transport {
+            Transport::Http { .. } => {
+                let response = self
+                    .http(&session, reqwest::Method::GET, CONFIGURATION_PATH, None)
+                    .await?;
                 decode_http(response).await
             }
-            Transport::Grpc { channel, headers } => {
-                let mut client =
-                    proto::policy_decision_point_client::PolicyDecisionPointClient::new(
-                        channel.clone(),
-                    );
-                let request =
-                    grpc_request(proto::GetConfigurationRequest {}, headers, self.timeout);
-                let response = client
-                    .get_configuration(request)
-                    .await
-                    .map_err(refusal_from_grpc)?
-                    .into_inner();
+            Transport::Grpc { .. } => {
+                let response = self
+                    .grpc(
+                        &session,
+                        "GetConfiguration",
+                        proto::GetConfigurationRequest {},
+                        |mut client, request| async move { client.get_configuration(request).await },
+                    )
+                    .await?;
                 Ok(configuration_from_proto(response))
+            }
+        }
+    }
+
+    /// The session of the next call: the one held while the attestation is the one it shows,
+    /// else a new connection showing the attestation as read now, with its listener's profile, so
+    /// a certificate, its token and the connection that shows them rotate together.
+    async fn session(&self) -> Result<Arc<Session>, Error> {
+        let inner = &self.inner;
+        let attested = match &inner.auth {
+            Some(auth) => auth.attested().await?,
+            None => None,
+        };
+        let mut held = inner.session.lock().await;
+        if let Some(session) = held.as_ref() {
+            let same = match (&session.attested, &attested) {
+                (Some(shown), Some(read)) => Arc::ptr_eq(shown, read),
+                (None, None) => true,
+                _ => false,
+            };
+            if same {
+                return Ok(Arc::clone(session));
+            }
+        }
+        let target = &inner.target;
+        let listener = match &inner.auth {
+            Some(_) => {
+                crate::tls::listener(
+                    &inner.roots,
+                    &target.host,
+                    target.port,
+                    attested.as_deref(),
+                    inner.timeout,
+                )
+                .await?
+            }
+            None => Listener::Tls,
+        };
+        let transport = if target.grpc {
+            let scheme = if target.secure { "https" } else { "http" };
+            let endpoint = Endpoint::from_shared(format!("{scheme}://{}", target.authority))?;
+            let endpoint = if target.secure {
+                endpoint.tls_config(inner.roots.grpc_tls(attested.as_deref()))?
+            } else {
+                endpoint
+            };
+            Transport::Grpc {
+                channel: endpoint.connect_lazy(),
+            }
+        } else {
+            let scheme = if target.secure { "https" } else { "http" };
+            Transport::Http {
+                base: format!("{scheme}://{}", target.authority),
+                client: inner
+                    .roots
+                    .http_client(attested.as_deref(), inner.timeout)?,
+            }
+        };
+        let session = Arc::new(Session {
+            attested,
+            listener,
+            transport,
+            nonce: std::sync::Mutex::new(None),
+        });
+        *held = Some(Arc::clone(&session));
+        Ok(session)
+    }
+
+    /// One HTTP call, with the credential's headers; refused `use_dpop_nonce` with a new nonce,
+    /// it is signed again and sent once more, never a second time.
+    async fn http(
+        &self,
+        session: &Session,
+        method: reqwest::Method,
+        path: &str,
+        body: Option<Vec<u8>>,
+    ) -> Result<reqwest::Response, Error> {
+        let Transport::Http { base, client } = &session.transport else {
+            unreachable!("an HTTP call on an HTTP session");
+        };
+        let url = format!("{base}{path}");
+        let mut retried = false;
+        loop {
+            let mut request = client
+                .request(method.clone(), &url)
+                .headers(self.inner.http_headers.clone())
+                .timeout(self.inner.timeout);
+            if let Some(body) = &body {
+                request = request
+                    .header("content-type", "application/json")
+                    .body(body.clone());
+            }
+            if let Some(auth) = &self.inner.auth {
+                let headers = auth
+                    .headers(
+                        session.listener,
+                        session.attested.as_ref(),
+                        method.as_str(),
+                        &url,
+                        session.nonce().as_deref(),
+                    )
+                    .await?;
+                for (name, value) in headers {
+                    request = request.header(name, value);
+                }
+            }
+            let response = request.send().await.map_err(http_failure)?;
+            let nonce = response
+                .headers()
+                .get("dpop-nonce")
+                .and_then(|value| value.to_str().ok());
+            let new_nonce = session.given(nonce);
+            if response.status() == reqwest::StatusCode::UNAUTHORIZED {
+                if let Some(auth) = &self.inner.auth {
+                    let asks_nonce = response
+                        .headers()
+                        .get_all("www-authenticate")
+                        .iter()
+                        .filter_map(|value| value.to_str().ok())
+                        .any(|value| value.contains(Refusal::USE_DPOP_NONCE));
+                    if asks_nonce && new_nonce && !retried {
+                        retried = true;
+                        continue;
+                    }
+                    auth.forget().await;
+                }
+            }
+            return Ok(response);
+        }
+    }
+
+    /// One gRPC call of `method`, with the credential's metadata; refused `use_dpop_nonce` with a
+    /// new nonce, it is signed again and sent once more, never a second time.
+    async fn grpc<T, R, F, Fut>(
+        &self,
+        session: &Session,
+        method: &str,
+        body: T,
+        call: F,
+    ) -> Result<R, Error>
+    where
+        T: Clone,
+        F: Fn(PolicyDecisionPointClient<Channel>, tonic::Request<T>) -> Fut,
+        Fut: Future<Output = Result<tonic::Response<R>, tonic::Status>>,
+    {
+        let Transport::Grpc { channel } = &session.transport else {
+            unreachable!("a gRPC call on a gRPC session");
+        };
+        let url = format!(
+            "https://{}{GRPC_SERVICE}/{method}",
+            self.inner.target.authority
+        );
+        let mut retried = false;
+        loop {
+            let mut request = tonic::Request::new(body.clone());
+            request.set_timeout(self.inner.timeout);
+            for (name, value) in &self.inner.grpc_headers {
+                request.metadata_mut().insert(name.clone(), value.clone());
+            }
+            if let Some(auth) = &self.inner.auth {
+                let headers = auth
+                    .headers(
+                        session.listener,
+                        session.attested.as_ref(),
+                        "POST",
+                        &url,
+                        session.nonce().as_deref(),
+                    )
+                    .await?;
+                for (name, value) in headers {
+                    let value = MetadataValue::try_from(value.as_str())
+                        .map_err(|error| Error::Credential(error.to_string()))?;
+                    request
+                        .metadata_mut()
+                        .insert(MetadataKey::from_static(name), value);
+                }
+            }
+            let client = PolicyDecisionPointClient::new(channel.clone());
+            match call(client, request).await {
+                Ok(response) => {
+                    session.given(metadata(response.metadata(), "dpop-nonce"));
+                    return Ok(response.into_inner());
+                }
+                Err(status) => {
+                    let new_nonce = session.given(metadata(status.metadata(), "dpop-nonce"));
+                    if status.code() == tonic::Code::Unauthenticated {
+                        if let Some(auth) = &self.inner.auth {
+                            let asks_nonce = metadata(status.metadata(), "permguard-error-code")
+                                == Some(Refusal::USE_DPOP_NONCE);
+                            if asks_nonce && new_nonce && !retried {
+                                retried = true;
+                                continue;
+                            }
+                            auth.forget().await;
+                        }
+                    }
+                    return Err(refusal_from_grpc(status));
+                }
             }
         }
     }
 }
 
-fn authority(url: &reqwest::Url) -> Result<String, Error> {
-    // `host_str` writes an IPv6 literal in its brackets already: bracketing it again made
-    // `[[::1]]`, which neither transport parses.
-    let host = url
+fn metadata<'a>(map: &'a tonic::metadata::MetadataMap, name: &str) -> Option<&'a str> {
+    map.get(name).and_then(|value| value.to_str().ok())
+}
+
+fn target(endpoint: &str) -> Result<Target, Error> {
+    let parsed =
+        reqwest::Url::parse(endpoint).map_err(|error| Error::InvalidEndpoint(error.to_string()))?;
+    let host = parsed
         .host_str()
         .ok_or_else(|| Error::InvalidEndpoint("host is required".to_owned()))?
         .to_owned();
-    Ok(url
+    if !matches!(parsed.path(), "" | "/") || parsed.query().is_some() || parsed.fragment().is_some()
+    {
+        return Err(Error::InvalidEndpoint(
+            "path, query, and fragment are not allowed".to_owned(),
+        ));
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err(Error::InvalidEndpoint(
+            "embedded credentials are not allowed".to_owned(),
+        ));
+    }
+    let (grpc, secure) = match parsed.scheme() {
+        "http" => (false, false),
+        "https" => (false, true),
+        "grpc" => (true, false),
+        "grpcs" => (true, true),
+        scheme => {
+            return Err(Error::InvalidEndpoint(format!(
+                "unsupported scheme {scheme:?}"
+            )));
+        }
+    };
+    // `host_str` writes an IPv6 literal in its brackets already: bracketing it again made
+    // `[[::1]]`, which neither transport parses.
+    let authority = parsed
         .port()
-        .map_or(host.clone(), |port| format!("{host}:{port}")))
+        .map_or(host.clone(), |port| format!("{host}:{port}"));
+    let port = parsed.port().unwrap_or(if secure { 443 } else { 80 });
+    Ok(Target {
+        grpc,
+        secure,
+        host,
+        port,
+        authority,
+    })
 }
 
 fn http_headers(source: &BTreeMap<String, String>) -> Result<HeaderMap, Error> {
@@ -301,16 +589,7 @@ fn grpc_headers(source: &BTreeMap<String, String>) -> Result<Vec<GrpcHeader>, Er
         .collect()
 }
 
-fn grpc_request<T>(body: T, headers: &[GrpcHeader], timeout: Duration) -> tonic::Request<T> {
-    let mut request = tonic::Request::new(body);
-    request.set_timeout(timeout);
-    for (name, value) in headers {
-        request.metadata_mut().insert(name.clone(), value.clone());
-    }
-    request
-}
-
-async fn decode_http<T: serde::de::DeserializeOwned>(
+pub(crate) async fn decode_http<T: serde::de::DeserializeOwned>(
     response: reqwest::Response,
 ) -> Result<T, Error> {
     let status = response.status();
@@ -331,7 +610,7 @@ async fn decode_http<T: serde::de::DeserializeOwned>(
     if !status.is_success() {
         let mut refusal = serde_json::from_slice::<Refusal>(&bytes).unwrap_or_else(|_| Refusal {
             error_class: http_class(status.as_u16()).to_owned(),
-            code: "http_status".to_owned(),
+            code: Refusal::HTTP_STATUS.to_owned(),
             message: String::from_utf8_lossy(&bytes).trim().to_owned(),
             http_status: None,
             grpc_status: None,
@@ -340,7 +619,7 @@ async fn decode_http<T: serde::de::DeserializeOwned>(
             refusal.error_class = http_class(status.as_u16()).to_owned();
         }
         if refusal.code.is_empty() {
-            refusal.code = "http_status".to_owned();
+            refusal.code = Refusal::HTTP_STATUS.to_owned();
         }
         if refusal.message.is_empty() {
             refusal.message = status
@@ -355,23 +634,23 @@ async fn decode_http<T: serde::de::DeserializeOwned>(
 }
 
 /// A call that failed in the client, said as over gRPC and in every Permguard SDK (BUG-0284).
-fn http_failure(error: reqwest::Error) -> Error {
+pub(crate) fn http_failure(error: reqwest::Error) -> Error {
     if error.is_timeout() {
         return Refusal::client_failure(
             Refusal::TIMEOUT,
-            format!("the data plane did not answer in time: {error}"),
+            format!("the server did not answer in time: {error}"),
         )
         .into();
     }
-    // A request that could not be built, or a redirect the plane never sends, is not the plane
+    // A request that could not be built, or a redirect a Plane never sends, is not the server
     // unreached. Anything else is an answer it never gave: a refused, reset or closed connection,
     // an answer cut short, a name that does not resolve, a TLS handshake that fails.
     if error.is_builder() || error.is_redirect() {
         return Error::Http(error);
     }
     Refusal::client_failure(
-        Refusal::UNREACHABLE,
-        format!("the data plane could not be reached: {error}"),
+        Refusal::CONNECT_FAILED,
+        format!("the server could not be reached: {error}"),
     )
     .into()
 }
@@ -394,7 +673,7 @@ fn refusal_from_grpc(status: tonic::Status) -> Error {
         let code = if timed_out {
             Some(Refusal::TIMEOUT)
         } else if status.code() == tonic::Code::Unavailable || transport_failed {
-            Some(Refusal::UNREACHABLE)
+            Some(Refusal::CONNECT_FAILED)
         } else {
             None
         };
@@ -427,7 +706,7 @@ fn refusal_from_grpc(status: tonic::Status) -> Error {
     .into()
 }
 
-fn http_class(status: u16) -> &'static str {
+pub(crate) fn http_class(status: u16) -> &'static str {
     match status {
         400 | 422 => "validation",
         409 => "conflict",

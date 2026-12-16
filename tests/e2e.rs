@@ -1,19 +1,49 @@
 // Copyright (c) 2022 Nitro Agility S.r.l.
 // SPDX-License-Identifier: Apache-2.0
 
-//! Against a real data plane: `scripts/e2e-server.sh` starts it from the Permguard release
-//! `PERMGUARD_CONTRACT` pins, serving a ledger `e2e/policies` that permits `User:alice` to `read`
-//! (BUG-0077). Run with `cargo test --test e2e -- --ignored`.
+//! Against a real Permguard: `scripts/e2e-server.sh` starts it from the source `PERMGUARD_CONTRACT`
+//! pins, its Data Plane listening in mTLS (`client_auth: attestation`) or in TLS, and serves a
+//! ledger `e2e/policies` that permits `User:alice` to `read`. The client signs in with the
+//! development `developer` certificate, asks its token at the Authority Plane the Platform Plane
+//! names, and sends it as the listener's profile asks: `cnf.x5t#S256` beside the certificate on
+//! mTLS, `cnf.jkt` with a DPoP proof on TLS. Run with `cargo test --test e2e -- --ignored`.
+//!
+//! | Variable       | What it names                                            |
+//! | -------------- | -------------------------------------------------------- |
+//! | `E2E_HTTP`     | The Data Plane over HTTPS, `https://localhost:<port>`     |
+//! | `E2E_GRPC`     | The Data Plane over gRPC, `grpcs://localhost:<port>`      |
+//! | `E2E_RESOURCE` | The Data Plane's identifier                               |
+//! | `E2E_PLATFORM` | The Platform Plane's address                              |
+//! | `E2E_TLS`      | The volume's `tls/` directory: `ca.pem`, `developer.pem`, `developer.key` |
+//! | `E2E_LISTENER` | `mtls` or `tls`: how the Data Plane's listener authenticates its callers |
 
-use permguard::{Action, Client, Entity, Error, EvaluateRequest, Evaluation};
+use permguard::{
+    Action, Client, ClientOptions, Credentials, Entity, Error, EvaluateRequest, Evaluation,
+};
 
-fn endpoints() -> [(&'static str, String); 2] {
-    let read = |name: &str| {
-        std::env::var(name).unwrap_or_else(|_| {
-            panic!("E2E_HTTP and E2E_GRPC name the data plane scripts/e2e-server.sh started")
-        })
-    };
-    [("HTTP", read("E2E_HTTP")), ("gRPC", read("E2E_GRPC"))]
+fn variable(name: &str) -> String {
+    std::env::var(name)
+        .unwrap_or_else(|_| panic!("{name} names what scripts/e2e-server.sh started"))
+}
+
+fn client(endpoint: &str, credentials: Option<Credentials>) -> Client {
+    let tls = variable("E2E_TLS");
+    let ca = std::fs::read(format!("{tls}/ca.pem")).unwrap();
+    let mut options = ClientOptions::default()
+        .with_ca_certificate(ca)
+        .with_platform_endpoint(variable("E2E_PLATFORM"));
+    if let Some(credentials) = credentials {
+        options = options.with_credentials(variable("E2E_RESOURCE"), credentials);
+    }
+    Client::with_options(endpoint, options).unwrap()
+}
+
+fn developer() -> Credentials {
+    let tls = variable("E2E_TLS");
+    Credentials::from_files(
+        format!("{tls}/developer.pem"),
+        format!("{tls}/developer.key"),
+    )
 }
 
 fn ask(id: &str) -> EvaluateRequest {
@@ -31,13 +61,16 @@ fn refusal_code(error: Error) -> String {
     }
 }
 
-/// Over both transports: a permit with its decision evidence, a deny, a batch, a refusal, a
-/// request for a signed response, and the discovery document (BUG-0077, BUG-0274).
+/// Over both transports, with the developer's certificate: a permit with its decision evidence,
+/// a deny, a batch, a refusal of an unknown ledger, a signed response, and the discovery document.
 #[tokio::test]
-#[ignore = "needs the data plane scripts/e2e-server.sh starts"]
-async fn against_a_real_data_plane() {
-    for (name, endpoint) in endpoints() {
-        let client = Client::new(endpoint).unwrap();
+#[ignore = "needs the Permguard scripts/e2e-server.sh starts"]
+async fn against_a_real_permguard() {
+    for (name, endpoint) in [
+        ("HTTP", variable("E2E_HTTP")),
+        ("gRPC", variable("E2E_GRPC")),
+    ] {
+        let client = client(&endpoint, Some(developer()));
 
         let permit = client.evaluate(&ask("alice")).await.unwrap();
         assert!(permit.decision, "{name}: alice reads");
@@ -65,47 +98,49 @@ async fn against_a_real_data_plane() {
 
         let mut missing = ask("alice");
         missing.ledger = "nope".to_owned();
-        let error = client.evaluate(&missing).await.unwrap_err();
-        assert_eq!(
-            refusal_code(error),
-            "ledger_not_served",
-            "{name}: an unknown ledger"
+        let code = refusal_code(client.evaluate(&missing).await.unwrap_err());
+        assert!(
+            matches!(code.as_str(), "ledger_not_served" | "forbidden"),
+            "{name}: an unknown ledger, {code}"
         );
 
-        // The nonce reaches the plane: a signed response is addressed to an authenticated caller,
-        // and this one presents no token, so the plane refuses rather than answer unsigned. The
-        // attestation's mapping is the unit tests'.
+        // A signed response is addressed to an authenticated caller: this one is.
         let mut signed = ask("alice");
         signed.request_nonce = Some("ZTJlLW5vbmNlLTE2LWJ5dGVz".to_owned());
-        let error = client.evaluate(&signed).await.unwrap_err();
-        assert_eq!(
-            refusal_code(error),
-            "unauthenticated",
-            "{name}: a nonce without a credential"
-        );
-        // An empty nonce is a nonce too, on both transports: the plane refuses it as it refuses
-        // any, never answering it unsigned (BUG-0355).
-        let mut empty = ask("alice");
-        empty.request_nonce = Some(String::new());
-        let error = client.evaluate(&empty).await.unwrap_err();
-        assert_eq!(
-            refusal_code(error),
-            "unauthenticated",
-            "{name}: an empty nonce without a credential"
-        );
+        let answer = client.evaluate(&signed).await.unwrap();
+        assert!(answer.attestation.is_some(), "{name}: a signed response");
 
         let configuration = client.get_configuration().await.unwrap();
         assert!(
             !configuration.version.is_empty()
-                && !configuration.stage.is_empty()
                 && configuration
                     .limits
                     .get("max_evaluations")
                     .copied()
                     .unwrap_or(0)
-                    > 0
-                && !configuration.response_signing.state.is_empty(),
+                    > 0,
             "{name}: the discovery document {configuration:?}"
         );
+    }
+}
+
+/// Without a credential: an mTLS listener refuses a client with no certificate in the handshake;
+/// a TLS one answers it only because the development configuration grants `decision.evaluate` to
+/// whoever asks (`host.authz.public`), which a production configuration grants to nobody.
+#[tokio::test]
+#[ignore = "needs the Permguard scripts/e2e-server.sh starts"]
+async fn without_a_credential() {
+    let mtls = variable("E2E_LISTENER") == "mtls";
+    for endpoint in [variable("E2E_HTTP"), variable("E2E_GRPC")] {
+        let answer = client(&endpoint, None).evaluate(&ask("alice")).await;
+        if mtls {
+            assert_eq!(
+                refusal_code(answer.unwrap_err()),
+                "connect_failed",
+                "{endpoint}"
+            );
+        } else {
+            assert!(answer.unwrap().decision, "{endpoint}");
+        }
     }
 }

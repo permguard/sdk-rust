@@ -19,14 +19,18 @@ says so and its repository is the authority.
 
 ## Packages
 
-191 packages.
+212 packages.
 
 | Package | Version | Licence | Source |
 | ------- | ------- | ------- | ------ |
 | `aho-corasick` | 1.1.3 | Unlicense OR MIT | https://github.com/BurntSushi/aho-corasick |
 | `anyhow` | 1.0.100 | MIT OR Apache-2.0 | https://github.com/dtolnay/anyhow |
+| `asn1-rs` | 0.7.2 | MIT OR Apache-2.0 | https://github.com/rusticata/asn1-rs.git |
+| `asn1-rs-derive` | 0.6.0 | MIT OR Apache-2.0 | https://github.com/rusticata/asn1-rs.git |
+| `asn1-rs-impl` | 0.2.0 | MIT/Apache-2.0 | https://github.com/rusticata/asn1-rs.git |
 | `async-trait` | 0.1.89 | MIT OR Apache-2.0 | https://github.com/dtolnay/async-trait |
 | `atomic-waker` | 1.1.2 | Apache-2.0 OR MIT | https://github.com/smol-rs/atomic-waker |
+| `autocfg` | 1.5.1 | Apache-2.0 OR MIT | https://github.com/cuviper/autocfg |
 | `axum` | 0.8.6 | MIT | https://github.com/tokio-rs/axum |
 | `axum-core` | 0.5.5 | MIT | https://github.com/tokio-rs/axum |
 | `base64` | 0.22.1 | MIT OR Apache-2.0 | https://github.com/marshallpierce/rust-base64 |
@@ -38,6 +42,9 @@ says so and its repository is the authority.
 | `cfg_aliases` | 0.2.2 | MIT | https://github.com/katharostech/cfg_aliases |
 | `chacha20` | 0.10.2 | MIT OR Apache-2.0 | https://github.com/RustCrypto/stream-ciphers |
 | `cpufeatures` | 0.3.1 | MIT OR Apache-2.0 | https://github.com/RustCrypto/utils |
+| `data-encoding` | 2.11.1 | MIT | https://github.com/ia0/data-encoding |
+| `der-parser` | 10.0.0 | MIT OR Apache-2.0 | https://github.com/rusticata/der-parser.git |
+| `deranged` | 0.5.9 | MIT OR Apache-2.0 | https://github.com/jhpratt/deranged |
 | `displaydoc` | 0.2.7 | MIT OR Apache-2.0 | https://github.com/yaahc/displaydoc |
 | `either` | 1.15.0 | MIT OR Apache-2.0 | https://github.com/rayon-rs/either |
 | `equivalent` | 1.0.2 | Apache-2.0 OR MIT | https://github.com/indexmap-rs/equivalent |
@@ -81,6 +88,7 @@ says so and its repository is the authority.
 | `itertools` | 0.14.0 | MIT OR Apache-2.0 | https://github.com/rust-itertools/itertools |
 | `itoa` | 1.0.15 | MIT OR Apache-2.0 | https://github.com/dtolnay/itoa |
 | `js-sys` | 0.3.106 | MIT OR Apache-2.0 | https://github.com/wasm-bindgen/wasm-bindgen/tree/master/crates/js-sys |
+| `lazy_static` | 1.5.1 | MIT OR Apache-2.0 | https://github.com/rust-lang-nursery/lazy-static.rs |
 | `libc` | 0.2.177 | MIT OR Apache-2.0 | https://github.com/rust-lang/libc |
 | `linux-raw-sys` | 0.11.0 | Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT | https://github.com/sunfishcode/linux-raw-sys |
 | `litemap` | 0.8.3 | Unicode-3.0 | https://github.com/unicode-org/icu4x |
@@ -89,8 +97,15 @@ says so and its repository is the authority.
 | `matchit` | 0.8.4 | MIT AND BSD-3-Clause | https://github.com/ibraheemdev/matchit |
 | `memchr` | 2.7.6 | Unlicense OR MIT | https://github.com/BurntSushi/memchr |
 | `mime` | 0.3.17 | MIT OR Apache-2.0 | https://github.com/hyperium/mime |
+| `minimal-lexical` | 0.2.1 | MIT/Apache-2.0 | https://github.com/Alexhuszagh/minimal-lexical |
 | `mio` | 1.1.0 | MIT | https://github.com/tokio-rs/mio |
 | `multimap` | 0.10.1 | MIT OR Apache-2.0 | https://github.com/havarnov/multimap |
+| `nom` | 7.1.3 | MIT | https://github.com/Geal/nom |
+| `num-bigint` | 0.4.8 | MIT OR Apache-2.0 | https://github.com/rust-num/num-bigint |
+| `num-conv` | 0.1.0 | MIT OR Apache-2.0 | https://github.com/jhpratt/num-conv |
+| `num-integer` | 0.1.47 | MIT OR Apache-2.0 | https://github.com/rust-num/num-integer |
+| `num-traits` | 0.2.19 | MIT OR Apache-2.0 | https://github.com/rust-num/num-traits |
+| `oid-registry` | 0.8.1 | MIT OR Apache-2.0 | https://github.com/rusticata/oid-registry.git |
 | `once_cell` | 1.21.3 | MIT OR Apache-2.0 | https://github.com/matklad/once_cell |
 | `percent-encoding` | 2.3.2 | MIT OR Apache-2.0 | https://github.com/servo/rust-url/ |
 | `petgraph` | 0.7.1 | MIT OR Apache-2.0 | https://github.com/petgraph/petgraph |
@@ -99,6 +114,7 @@ says so and its repository is the authority.
 | `pin-project-lite` | 0.2.16 | Apache-2.0 OR MIT | https://github.com/taiki-e/pin-project-lite |
 | `pin-utils` | 0.1.0 | MIT OR Apache-2.0 | https://github.com/rust-lang-nursery/pin-utils |
 | `potential_utf` | 0.1.4 | Unicode-3.0 | https://github.com/unicode-org/icu4x |
+| `powerfmt` | 0.2.1 | MIT OR Apache-2.0 | https://github.com/jhpratt/powerfmt |
 | `prettyplease` | 0.2.37 | MIT OR Apache-2.0 | https://github.com/dtolnay/prettyplease |
 | `proc-macro2` | 1.0.103 | MIT OR Apache-2.0 | https://github.com/dtolnay/proc-macro2 |
 | `prost` | 0.14.1 | Apache-2.0 | https://github.com/tokio-rs/prost |
@@ -122,6 +138,7 @@ says so and its repository is the authority.
 | `reqwest` | 0.12.28 | MIT OR Apache-2.0 | https://github.com/seanmonstar/reqwest |
 | `ring` | 0.17.14 | Apache-2.0 AND ISC | https://github.com/briansmith/ring |
 | `rustc-hash` | 2.1.3 | Apache-2.0 OR MIT | https://github.com/rust-lang/rustc-hash |
+| `rusticata-macros` | 4.1.0 | MIT/Apache-2.0 | https://github.com/rusticata/rusticata-macros.git |
 | `rustix` | 1.1.2 | Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT | https://github.com/bytecodealliance/rustix |
 | `rustls` | 0.23.45 | Apache-2.0 OR ISC OR MIT | https://github.com/rustls/rustls |
 | `rustls-pki-types` | 1.15.1 | MIT OR Apache-2.0 | https://github.com/rustls/pki-types |
@@ -147,6 +164,9 @@ says so and its repository is the authority.
 | `tempfile` | 3.23.0 | MIT OR Apache-2.0 | https://github.com/Stebalien/tempfile |
 | `thiserror` | 2.0.21 | MIT OR Apache-2.0 | https://github.com/dtolnay/thiserror |
 | `thiserror-impl` | 2.0.21 | MIT OR Apache-2.0 | https://github.com/dtolnay/thiserror |
+| `time` | 0.3.45 | MIT OR Apache-2.0 | https://github.com/time-rs/time |
+| `time-core` | 0.1.7 | MIT OR Apache-2.0 | https://github.com/time-rs/time |
+| `time-macros` | 0.2.25 | MIT OR Apache-2.0 | https://github.com/time-rs/time |
 | `tinystr` | 0.8.2 | Unicode-3.0 | https://github.com/unicode-org/icu4x |
 | `tinyvec` | 1.13.3 | Zlib OR Apache-2.0 OR MIT | https://github.com/Lokathor/tinyvec |
 | `tokio` | 1.48.0 | MIT | https://github.com/tokio-rs/tokio |
@@ -206,6 +226,7 @@ says so and its repository is the authority.
 | `windows_x86_64_msvc` | 0.53.1 | MIT OR Apache-2.0 | https://github.com/microsoft/windows-rs |
 | `wit-bindgen` | 0.46.0 | Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT | https://github.com/bytecodealliance/wit-bindgen |
 | `writeable` | 0.6.4 | Unicode-3.0 | https://github.com/unicode-org/icu4x |
+| `x509-parser` | 0.18.1 | MIT OR Apache-2.0 | https://github.com/rusticata/x509-parser.git |
 | `yoke` | 0.8.1 | Unicode-3.0 | https://github.com/unicode-org/icu4x |
 | `yoke-derive` | 0.8.1 | Unicode-3.0 | https://github.com/unicode-org/icu4x |
 | `zerofrom` | 0.1.8 | Unicode-3.0 | https://github.com/unicode-org/icu4x |
