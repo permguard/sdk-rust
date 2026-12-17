@@ -1245,3 +1245,196 @@ fn sec_015_a_secret_file_others_may_read_is_refused() {
         Some("belongs to another user")
     );
 }
+
+/// The SVIDs a fake SPIFFE Workload API gives, and the security header of every request it
+/// received: `FetchX509SVID`, its messages as the Workload API's protocol writes them.
+mod workload {
+    use std::pin::Pin;
+    use std::sync::{Arc, Mutex};
+
+    /// `X509SVIDRequest`.
+    #[derive(Clone, PartialEq, prost::Message)]
+    pub(super) struct X509SvidRequest {}
+
+    /// `X509SVIDResponse`: its SVIDs.
+    #[derive(Clone, PartialEq, prost::Message)]
+    pub(super) struct X509SvidResponse {
+        #[prost(message, repeated, tag = "1")]
+        pub(super) svids: Vec<X509Svid>,
+    }
+
+    /// `X509SVID`: its SPIFFE ID, its certificates in DER and its PKCS#8 key.
+    #[derive(Clone, PartialEq, prost::Message)]
+    pub(super) struct X509Svid {
+        #[prost(string, tag = "1")]
+        pub(super) spiffe_id: String,
+        #[prost(bytes = "vec", tag = "2")]
+        pub(super) x509_svid: Vec<u8>,
+        #[prost(bytes = "vec", tag = "3")]
+        pub(super) x509_svid_key: Vec<u8>,
+        #[prost(bytes = "vec", tag = "4")]
+        pub(super) bundle: Vec<u8>,
+    }
+
+    #[derive(Clone)]
+    pub(super) struct Workload {
+        pub(super) svids: Vec<X509Svid>,
+        pub(super) headers: Arc<Mutex<Vec<Option<String>>>>,
+    }
+
+    impl tonic::server::NamedService for Workload {
+        const NAME: &'static str = "SpiffeWorkloadAPI";
+    }
+
+    type Answers =
+        Pin<Box<dyn tokio_stream::Stream<Item = Result<X509SvidResponse, tonic::Status>> + Send>>;
+
+    struct Fetch(Vec<X509Svid>, Arc<Mutex<Vec<Option<String>>>>);
+
+    impl tonic::server::ServerStreamingService<X509SvidRequest> for Fetch {
+        type Response = X509SvidResponse;
+        type ResponseStream = Answers;
+        type Future = Pin<
+            Box<
+                dyn std::future::Future<Output = Result<tonic::Response<Answers>, tonic::Status>>
+                    + Send,
+            >,
+        >;
+
+        fn call(&mut self, request: tonic::Request<X509SvidRequest>) -> Self::Future {
+            self.1.lock().unwrap().push(
+                request
+                    .metadata()
+                    .get("workload.spiffe.io")
+                    .and_then(|value| value.to_str().ok())
+                    .map(ToOwned::to_owned),
+            );
+            let svids = self.0.clone();
+            Box::pin(async move {
+                let answers: Answers = Box::pin(tokio_stream::once(Ok(X509SvidResponse { svids })));
+                Ok(tonic::Response::new(answers))
+            })
+        }
+    }
+
+    impl tower::Service<http::Request<tonic::body::Body>> for Workload {
+        type Response = http::Response<tonic::body::Body>;
+        type Error = std::convert::Infallible;
+        type Future =
+            Pin<Box<dyn std::future::Future<Output = Result<Self::Response, Self::Error>> + Send>>;
+
+        fn poll_ready(
+            &mut self,
+            _: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Result<(), Self::Error>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+
+        fn call(&mut self, request: http::Request<tonic::body::Body>) -> Self::Future {
+            let fetch = Fetch(self.svids.clone(), Arc::clone(&self.headers));
+            Box::pin(async move {
+                let codec = tonic_prost::ProstCodec::<X509SvidResponse, X509SvidRequest>::default();
+                Ok(tonic::server::Grpc::new(codec)
+                    .server_streaming(fetch, request)
+                    .await)
+            })
+        }
+    }
+}
+
+/// `req1-iam-community.md` SDKs ("Add a credential from files: an access key file, a certificate
+/// and key, or the SPIFFE Workload API"; `SPIFFE_ENDPOINT_SOCKET`), as the five other SDKs test
+/// theirs: a Workload API on a Unix socket gives two SVIDs. The one the client names is its
+/// attestation, asked with the security header: its SPIFFE ID the `client_id`, the token bound to
+/// its certificate toward an mTLS listener, which it shows over HTTP and gRPC. Without an id the
+/// two are refused, naming the choice to make, and an id the socket does not give is refused too:
+/// neither asks a token.
+#[cfg(unix)]
+#[tokio::test]
+async fn an_svid_from_the_workload_api_is_the_credential() {
+    const CHECKOUT: &str = "spiffe://acme.com/ns/checkout/sa/checkout";
+    const OTHER: &str = "spiffe://acme.com/ns/checkout/sa/other";
+    let lab = Lab::start("svid", ClientAuth::Required).await;
+    let svid = |id: &str| {
+        let issued = lab
+            .ca
+            .issue(&[], Some(id), &rcgen::PKCS_ECDSA_P256_SHA256, false);
+        let key = KeyPair::from_pem(&issued.key).unwrap();
+        (
+            workload::X509Svid {
+                spiffe_id: id.to_owned(),
+                x509_svid: issued.der.clone(),
+                x509_svid_key: key.serialize_der(),
+                bundle: CertificateDer::from_pem_slice(lab.ca.pem.as_bytes())
+                    .unwrap()
+                    .to_vec(),
+            },
+            issued.der,
+        )
+    };
+    let (checkout, checkout_der) = svid(CHECKOUT);
+    let (other, _) = svid(OTHER);
+    let headers = Arc::new(Mutex::new(Vec::new()));
+    let socket = lab.files.join("workload.sock");
+    let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+    let service = workload::Workload {
+        svids: vec![other, checkout],
+        headers: Arc::clone(&headers),
+    };
+    let served = tokio::spawn(async move {
+        tonic::transport::Server::builder()
+            .add_service(service)
+            .serve_with_incoming(tokio_stream::wrappers::UnixListenerStream::new(listener))
+            .await
+            .unwrap();
+    });
+    let socket = format!("unix://{}", socket.display());
+
+    let credentials = Credentials::from_spiffe(&socket, Some(CHECKOUT)).unwrap();
+    for endpoint in [lab.http.clone(), lab.grpc.clone()] {
+        let client = lab.client(&endpoint, credentials.clone());
+        assert!(
+            client.evaluate(&ask()).await.unwrap().decision,
+            "{endpoint}"
+        );
+    }
+    let issued = lab.issued();
+    assert_eq!(issued.len(), 2, "one token a client: {issued:?}");
+    for claims in &issued {
+        assert_eq!(claims["sub"], CHECKOUT, "its SPIFFE ID is the client_id");
+        assert_eq!(claims["aud"], DATA_PLANE);
+        assert_eq!(
+            claims["cnf"]["x5t#S256"],
+            sha256_base64url(&checkout_der),
+            "bound to the SVID named: {claims}"
+        );
+    }
+    for plane in [&lab.plane, &lab.grpc_plane] {
+        let served = plane.lock().unwrap().served.clone();
+        assert_eq!(served.len(), 1);
+        assert!(served.iter().all(|(scheme, _)| scheme == "Bearer"));
+    }
+    assert!(
+        headers
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|header| header.as_deref() == Some("true")),
+        "every request carries the Workload API's security header"
+    );
+
+    for (id, said) in [
+        (None, "gives 2 SVIDs: name the one to take"),
+        (
+            Some("spiffe://acme.com/ns/payments/sa/payments"),
+            "gives no SVID spiffe://acme.com/ns/payments/sa/payments",
+        ),
+    ] {
+        let credentials = Credentials::from_spiffe(&socket, id).unwrap();
+        let client = lab.client(&lab.http, credentials);
+        let refused = client.evaluate(&ask()).await.unwrap_err();
+        assert!(format!("{refused}").contains(said), "{refused}");
+    }
+    assert_eq!(lab.issued().len(), 2, "no token asked without the one SVID");
+    served.abort();
+}
