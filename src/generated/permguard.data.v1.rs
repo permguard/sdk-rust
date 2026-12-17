@@ -319,6 +319,12 @@ pub struct EventStore {
     /// profile of this interface's type.
     #[prost(string, tag = "3")]
     pub profile: ::prost::alloc::string::String,
+    /// The tenant the zone belongs to: `administration`, `application` or a UUID
+    /// in lower case; `application` when empty. The zone and the ledger are
+    /// looked for among that tenant's alone: one of another tenant is, to this
+    /// submission, one the plane does not serve.
+    #[prost(string, tag = "4")]
+    pub tenant: ::prost::alloc::string::String,
 }
 /// The typed occurrence: which registered contract it is, and its payload.
 ///
