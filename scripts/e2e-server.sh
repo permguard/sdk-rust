@@ -34,7 +34,8 @@ perl -0pi -e 's{^(dataPlane:\n.*?)(?=^  mirrors:)}{
   $block =~ s{^(\s+)addr: 127\.0\.0\.1:(\d+)\n(?!\s+public_url)}{$1addr: 127.0.0.1:$2\n$1public_url: "https://localhost:$2"\n}gm;
   $block
 }gsme' "$work/config.yml"
-echo "$mode" > "$work/mode"
-echo "$offset" > "$work/offset"
+# Written whole, the offset first: scripts/e2e-ledger.sh reads them as soon as the mode exists.
+echo "$offset" > "$work/offset.tmp" && mv "$work/offset.tmp" "$work/offset"
+echo "$mode" > "$work/mode.tmp" && mv "$work/mode.tmp" "$work/mode"
 cd "$work"
 exec "$E2E_BIN/permguard-all-in-one" "$work/config.yml"

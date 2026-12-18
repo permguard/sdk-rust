@@ -12,6 +12,13 @@ set -euo pipefail
 
 work="$1"
 : "${E2E_BIN:?the directory holding the permguard CLI}"
+# scripts/e2e-server.sh, started in the background just before, writes the mode and the offset
+# before it starts the server: wait for them rather than race it.
+for _ in $(seq 1 60); do
+  [[ -s "$work/mode" && -s "$work/offset" ]] && break
+  sleep 1
+done
+[[ -s "$work/mode" && -s "$work/offset" ]] || { echo "scripts/e2e-server.sh never started in $work" >&2; exit 1; }
 mode="$(cat "$work/mode")"
 offset="$(cat "$work/offset")"
 tls="$work/volume/tls"
