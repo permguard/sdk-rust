@@ -661,3 +661,27 @@ async fn an_answer_that_does_not_read_is_a_malformed_response() {
     );
     http.abort();
 }
+
+/// An HTTP endpoint may name the path a gateway serves the Data Plane under: every call goes
+/// below it, its trailing `/` left out. A gRPC endpoint names no path.
+#[tokio::test]
+async fn an_http_endpoint_path_is_where_its_calls_go() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let state = HttpState::default();
+    let router = Router::new()
+        .route("/billing/access/v1/evaluation", post(http_evaluate))
+        .with_state(state.clone());
+    let http = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let client = Client::new(format!("http://127.0.0.1:{}/billing/", address.port())).unwrap();
+    assert!(client.evaluate(&sample_request()).await.unwrap().decision);
+    http.abort();
+    assert!(matches!(
+        Client::new("grpc://127.0.0.1:7443/billing"),
+        Err(Error::InvalidEndpoint(_))
+    ));
+    assert!(matches!(
+        Client::new("https://127.0.0.1:7443/billing?x=1"),
+        Err(Error::InvalidEndpoint(_))
+    ));
+}

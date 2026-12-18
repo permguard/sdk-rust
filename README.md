@@ -200,6 +200,7 @@ let configuration = client.get_configuration().await?;
 | `with_header`            | a static header, also sent as gRPC metadata; never `authorization` or `dpop`                                               |
 
 An endpoint's host may be a name, an IPv4 address, or an IPv6 address in brackets: `grpc://[::1]:7443`.
+An `http://` or `https://` endpoint may also name a path, where a gateway serves the data plane: `https://gateway.acme.example/billing` sends every call below `/billing`, and its DPoP proofs name that URL; a `grpc://` or `grpcs://` endpoint names none.
 
 `get_configuration` reads the data plane's discovery document.
 The client is cheap to clone and reuses its HTTP pool or gRPC channel: create it once and share it.
@@ -249,6 +250,7 @@ How a token travels depends on the data plane's listener, which the client learn
 A certificate or an SVID is always offered on the wire.
 Files are read again when they change, and an SVID once half its validity has passed: a new certificate gets a new token and a new connection.
 A DPoP proof carries the nonce its connection's replica gave: refused `use_dpop_nonce`, the call is signed again with the new nonce and sent once more on the same connection, and a second refusal is the answer.
+Its proofs follow Permguard's DPoP vectors, in [tests/vectors](tests/vectors): an EC P-256 or P-384 key signs `ES256` or `ES384`, an Ed25519 key `EdDSA`, an RSA key `PS256`.
 An access key's token is a bearer unless the Authority Plane binds every token, as its `regulated` profile does: the client then binds it to a key of its own, kept in memory.
 No token is asked with an expired certificate, and none outlives it.
 
@@ -272,7 +274,7 @@ They follow Permguard's shared vectors, in [tests/vectors](tests/vectors).
 This major version implements `permguard.api.pdp.native.v1`.
 Compatibility is tied to that versioned interface, not to a server minor version.
 
-The contract this release carries is the one of the Permguard [PERMGUARD_CONTRACT](PERMGUARD_CONTRACT) names, a release tag or, until the iteration's release, a commit: its `pdp.proto`, in `proto/`, its shared vectors of identifiers and selectors, in `tests/vectors/`, and its registry of stable codes, in `tests/contracts/`.
+The contract this release carries is the one of the Permguard [PERMGUARD_CONTRACT](PERMGUARD_CONTRACT) names, a release tag or, until the iteration's release, a commit: its `pdp.proto`, in `proto/`, its shared vectors of identifiers, selectors and DPoP proofs, in `tests/vectors/`, and its registry of stable codes, in `tests/contracts/`.
 CI fails when a copy differs from it, and runs the end-to-end tests against that Permguard's data plane, built from its source, over HTTP and gRPC, on TLS and mutual TLS.
 An answer that does not read as the contract's, the data plane's, the Platform Plane's document or the Authority Plane's token answer, is refused `malformed_response`, class `unavailable`.
 It covers the decision interface: a request may ask for a signed response with `request_nonce`, and the answer carries the plane's `attestation` and each decision's `context.evidence`; the discovery document carries the version, lifecycle, limits and response signing.

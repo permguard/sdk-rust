@@ -20,7 +20,7 @@ if ! grep -v '^option ' "$root/proto/pdp.proto" | diff -u "$pinned" -; then
   echo "proto/pdp.proto is not the pdp.proto of Permguard ${ref}: copy it again and regenerate" >&2
   exit 1
 fi
-for vectors in identifiers.json selectors.json; do
+for vectors in identifiers.json selectors.json dpop.json; do
   curl -fsSL "$base/vectors/$vectors" -o "$pinned"
   if ! diff -u "$pinned" "$root/tests/vectors/$vectors"; then
     echo "tests/vectors/$vectors is not the one of Permguard ${ref}: copy it again" >&2

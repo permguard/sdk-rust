@@ -350,7 +350,7 @@ impl Auth {
             }
         }
         let authority = self.authority(state, now).await?;
-        let url = format!("{}{TOKEN_PATH}", authority.url);
+        let url = token_url(&authority.url);
         let mut form = vec![
             ("grant_type", "client_credentials".to_owned()),
             ("resource", self.resource.to_string()),
@@ -685,8 +685,14 @@ fn url_form(text: &str) -> String {
     encoded
 }
 
+/// The Authority Plane's token endpoint at `base`, an address `https_base` wrote: the URL a token
+/// request's DPoP proof names.
+pub(crate) fn token_url(base: &str) -> String {
+    format!("{base}{TOKEN_PATH}")
+}
+
 /// An `https://` address with no path, query or credentials, written without a trailing `/`.
-fn https_base(what: &str, url: &str) -> Result<String, Error> {
+pub(crate) fn https_base(what: &str, url: &str) -> Result<String, Error> {
     let parsed = reqwest::Url::parse(url)
         .map_err(|error| Error::InvalidOption(format!("{what} {url:?}: {error}")))?;
     let bare = parsed.scheme() == "https"

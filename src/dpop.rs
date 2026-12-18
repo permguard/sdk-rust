@@ -160,29 +160,59 @@ impl ProofKey {
         nonce: Option<&str>,
         now: u64,
     ) -> Result<String, String> {
-        let random = SystemRandom::new();
         let mut jti = [0u8; 16];
-        random
+        SystemRandom::new()
             .fill(&mut jti)
             .map_err(|_| "the system's random source refused".to_owned())?;
-        let mut claims = json!({
-            "jti": URL_SAFE_NO_PAD.encode(jti),
-            "htm": method,
-            "htu": url.split(['?', '#']).next().unwrap_or(url),
-            "iat": now,
-        });
-        if let Some(token) = access_token {
-            claims["ath"] = token_hash(token).into();
-        }
+        self.proof_with_jti(
+            &URL_SAFE_NO_PAD.encode(jti),
+            method,
+            url,
+            access_token,
+            nonce,
+            now,
+        )
+    }
+
+    /// The proof of `proof` with its `jti` given: what the DPoP vectors fix. Its header and
+    /// claims are written in the order of the specification's example, so an Ed25519 proof is
+    /// the vectors' to the byte.
+    fn proof_with_jti(
+        &self,
+        jti: &str,
+        method: &str,
+        url: &str,
+        access_token: Option<&str>,
+        nonce: Option<&str>,
+        now: u64,
+    ) -> Result<String, String> {
+        let text = |value: &str| Value::from(value).to_string();
+        let htu = url.split(['?', '#']).next().unwrap_or(url);
+        let mut claims = format!(
+            r#"{{"jti":{},"htm":{},"htu":{},"iat":{now}"#,
+            text(jti),
+            text(method),
+            text(htu)
+        );
         if let Some(nonce) = nonce {
-            claims["nonce"] = nonce.into();
+            claims.push_str(&format!(r#","nonce":{}"#, text(nonce)));
         }
-        let header = json!({ "typ": PROOF_TYPE, "alg": self.alg, "jwk": self.jwk });
+        if let Some(token) = access_token {
+            claims.push_str(&format!(r#","ath":{}"#, text(&token_hash(token))));
+        }
+        claims.push('}');
+        let header = format!(
+            r#"{{"typ":{},"alg":{},"jwk":{}}}"#,
+            text(PROOF_TYPE),
+            text(self.alg),
+            written_jwk(&self.jwk)
+        );
         let signing = format!(
             "{}.{}",
-            URL_SAFE_NO_PAD.encode(header.to_string()),
-            URL_SAFE_NO_PAD.encode(claims.to_string())
+            URL_SAFE_NO_PAD.encode(header),
+            URL_SAFE_NO_PAD.encode(claims)
         );
+        let random = SystemRandom::new();
         let signature = match &self.signer {
             Signer::Ecdsa(pair) => pair
                 .sign(&random, signing.as_bytes())
@@ -202,6 +232,21 @@ impl ProofKey {
         .map_err(|_| "the proof could not be signed".to_owned())?;
         Ok(format!("{signing}.{}", URL_SAFE_NO_PAD.encode(signature)))
     }
+}
+
+/// A public JWK as a proof's header carries it: `kty` first, then the members of its type in
+/// the order RFC 7518 lists them.
+fn written_jwk(jwk: &Value) -> String {
+    let names: &[&str] = match jwk.get("kty").and_then(Value::as_str) {
+        Some("EC") => &["kty", "crv", "x", "y"],
+        Some("OKP") => &["kty", "crv", "x"],
+        _ => &["kty", "n", "e"],
+    };
+    let members: Vec<String> = names
+        .iter()
+        .map(|name| format!("{}:{}", Value::from(*name), jwk[*name]))
+        .collect();
+    format!("{{{}}}", members.join(","))
 }
 
 /// The RFC 7638 thumbprint of a public JWK: the SHA-256 of its required members, in
@@ -276,3 +321,7 @@ fn rsa(
         json!({ "kty": "RSA", "n": unsigned(public.modulus), "e": unsigned(public.exponent) });
     Ok(("PS256", Signer::Rsa(pair), jwk))
 }
+
+#[cfg(test)]
+#[path = "dpop_vectors_tests.rs"]
+mod dpop_vectors_tests;

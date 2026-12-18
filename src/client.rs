@@ -132,6 +132,9 @@ struct Target {
     port: u16,
     /// The host and port as the endpoint names them.
     authority: String,
+    /// The path an HTTP endpoint names, without its trailing `/`: where a gateway serves the
+    /// Data Plane, its `public_url`; empty for a gRPC endpoint, which names none.
+    path: String,
 }
 
 /// One connection's worth of state: the transport showing one attestation, the listener profile
@@ -390,7 +393,6 @@ impl Client {
         }
         let target = &inner.target;
         let expected = inner.expect_identifier.clone().map(Expected::new);
-        let scheme = if target.secure { "https" } else { "http" };
         let tls = if target.secure {
             Some(inner.roots.plane(attested.as_deref(), expected.as_ref())?)
         } else {
@@ -443,7 +445,7 @@ impl Client {
                     None => builder,
                 };
                 Transport::Http {
-                    base: format!("{scheme}://{}", target.authority),
+                    base: http_base(target),
                     client: builder.build()?,
                 }
             }
@@ -471,7 +473,7 @@ impl Client {
         let Transport::Http { base, client } = &session.transport else {
             unreachable!("an HTTP call on an HTTP session");
         };
-        let url = format!("{base}{path}");
+        let url = http_url(base, path);
         let mut retried = false;
         loop {
             let mut request = client
@@ -542,9 +544,9 @@ impl Client {
         let Transport::Grpc { channel } = &session.transport else {
             unreachable!("a gRPC call on a gRPC session");
         };
-        let url = format!(
-            "https://{}{GRPC_SERVICE}/{method}",
-            self.inner.target.authority
+        let url = grpc_url(
+            &self.inner.target.authority,
+            &format!("{GRPC_SERVICE}/{method}"),
         );
         let mut retried = false;
         loop {
@@ -610,10 +612,9 @@ fn target(endpoint: &str) -> Result<Target, Error> {
         .host_str()
         .ok_or_else(|| Error::InvalidEndpoint("host is required".to_owned()))?
         .to_owned();
-    if !matches!(parsed.path(), "" | "/") || parsed.query().is_some() || parsed.fragment().is_some()
-    {
+    if parsed.query().is_some() || parsed.fragment().is_some() {
         return Err(Error::InvalidEndpoint(
-            "path, query, and fragment are not allowed".to_owned(),
+            "query and fragment are not allowed".to_owned(),
         ));
     }
     if !parsed.username().is_empty() || parsed.password().is_some() {
@@ -638,13 +639,52 @@ fn target(endpoint: &str) -> Result<Target, Error> {
         .port()
         .map_or(host.clone(), |port| format!("{host}:{port}"));
     let port = parsed.port().unwrap_or(if secure { 443 } else { 80 });
+    // An HTTP endpoint may name the path a gateway serves the Data Plane under; a gRPC service's
+    // path is its own, so a gRPC endpoint names none.
+    let path = parsed.path().trim_end_matches('/').to_owned();
+    if grpc && !path.is_empty() {
+        return Err(Error::InvalidEndpoint(
+            "a gRPC endpoint names no path".to_owned(),
+        ));
+    }
     Ok(Target {
         grpc,
         secure,
         host,
         port,
         authority,
+        path,
     })
+}
+
+/// Where an HTTP endpoint's calls go: its scheme, its host and port, and its path.
+fn http_base(target: &Target) -> String {
+    let scheme = if target.secure { "https" } else { "http" };
+    format!("{scheme}://{}{}", target.authority, target.path)
+}
+
+/// The URL the client calls for the operation at `path` of `endpoint`, as its session builds it:
+/// what the DPoP vectors' `htu.url_of` checks.
+#[cfg(test)]
+pub(crate) fn call_url(endpoint: &str, path: &str) -> Result<String, Error> {
+    let target = target(endpoint)?;
+    Ok(if target.grpc {
+        grpc_url(&target.authority, path)
+    } else {
+        http_url(&http_base(&target), path)
+    })
+}
+
+/// The URL of an HTTP call, the one its DPoP proof's `htu` names: the endpoint, its path
+/// included and written without a trailing `/`, then the operation's path.
+fn http_url(base: &str, path: &str) -> String {
+    format!("{base}{path}")
+}
+
+/// The URL a gRPC call's DPoP proof names, the Planes' gRPC profile of RFC 9449:
+/// `https://<host>:<port>/<service>/<method>`, on TLS whatever the endpoint's scheme says.
+fn grpc_url(authority: &str, path: &str) -> String {
+    format!("https://{authority}{path}")
 }
 
 fn http_headers(source: &BTreeMap<String, String>) -> Result<HeaderMap, Error> {
