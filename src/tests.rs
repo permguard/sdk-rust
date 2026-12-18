@@ -16,8 +16,8 @@ use tonic::{Request, Response, Status};
 
 use crate::proto;
 use crate::{
-    Action, Client, ClientOptions, Entity, Error, EvaluateRequest, Evaluation, EvaluationOptions,
-    EvaluationsSemantic,
+    Action, Client, ClientOptions, Credentials, Entity, Error, EvaluateRequest, Evaluation,
+    EvaluationOptions, EvaluationsSemantic,
 };
 
 #[derive(Clone, Default)]
@@ -405,12 +405,12 @@ impl proto::policy_decision_point_server::PolicyDecisionPoint for TokenPdp {
 }
 
 /// BUG-0275: `grpcs://` is TLS: a PDP whose certificate chains to the CA the options name is
-/// reached, and a bearer token travels to it; without a configuration the webpki roots are used,
-/// so a private CA is refused at the handshake rather than never attempted. TLS on `grpc://` is
-/// refused when the client is built.
+/// reached, and a given token travels to it as a bearer; without a CA the system's authorities
+/// are used, so a private CA is refused at the handshake rather than never attempted. A credential is never
+/// a static header, and never crosses a plaintext endpoint.
 #[tokio::test]
-async fn grpcs_completes_a_tls_handshake_and_carries_the_bearer_token() {
-    use tonic::transport::{Certificate, ClientTlsConfig, Identity, ServerTlsConfig};
+async fn grpcs_completes_a_tls_handshake_and_carries_the_given_token() {
+    use tonic::transport::{Identity, ServerTlsConfig};
 
     let rcgen::CertifiedKey { cert, signing_key } =
         rcgen::generate_simple_self_signed(vec!["localhost".to_owned()]).unwrap();
@@ -431,21 +431,24 @@ async fn grpcs_completes_a_tls_handshake_and_carries_the_bearer_token() {
     });
 
     let endpoint = format!("grpcs://localhost:{}", address.port());
+    let given = crate::auth_tests::access_token(&json!({ "aud": crate::auth_tests::DATA_PLANE }));
+    let ca_file = crate::auth_tests::directory("grpcs").join("ca.pem");
+    std::fs::write(&ca_file, cert.pem()).unwrap();
     let client = Client::with_options(
         &endpoint,
         ClientOptions::default()
-            .with_grpc_tls(
-                ClientTlsConfig::new()
-                    .ca_certificate(Certificate::from_pem(cert.pem()))
-                    .domain_name("localhost"),
-            )
-            .with_header("authorization", "Bearer t1"),
+            .with_ca_file(&ca_file)
+            .with_resource(crate::auth_tests::DATA_PLANE)
+            .with_credentials(Credentials::from_token(given.clone())),
     )
     .unwrap();
     assert!(client.evaluate(&sample_request()).await.unwrap().decision);
-    assert_eq!(token.lock().unwrap().as_deref(), Some("Bearer t1"));
+    assert_eq!(
+        token.lock().unwrap().clone(),
+        Some(format!("Bearer {given}"))
+    );
 
-    // The webpki roots do not hold the private CA: refused at the handshake.
+    // The system's authorities do not hold the private CA: refused at the handshake.
     let refused = Client::new(&endpoint)
         .unwrap()
         .evaluate(&sample_request())
@@ -455,19 +458,50 @@ async fn grpcs_completes_a_tls_handshake_and_carries_the_bearer_token() {
         !refused.to_string().contains("without TLS enabled"),
         "{refused}"
     );
-    // TLS asked of a plaintext endpoint is a configuration mistake.
+    // A credential is never a static header, and never crosses a plaintext endpoint.
+    for header in ["authorization", "DPoP"] {
+        assert!(matches!(
+            Client::with_options(
+                &endpoint,
+                ClientOptions::default().with_header(header, "Bearer t1"),
+            ),
+            Err(Error::InvalidOption(_))
+        ));
+    }
     assert!(matches!(
         Client::with_options(
             format!("grpc://localhost:{}", address.port()),
-            ClientOptions::default().with_grpc_tls(ClientTlsConfig::new()),
+            ClientOptions::default()
+                .with_resource(crate::auth_tests::DATA_PLANE)
+                .with_credentials(Credentials::from_token(given)),
         ),
         Err(Error::InvalidOption(_))
     ));
     server.abort();
+    let _ = std::fs::remove_dir_all(ca_file.parent().unwrap());
 }
 
 /// BUG-0306, BUG-0307: 2^53 crosses gRPC, as the server takes it; an integer past it is the
 /// `Error::Refusal` the server answers over HTTP, class `validation`, code `value_unrepresentable`.
+/// The tenant beside the zone goes on both transports as written, and is left out when absent.
+#[test]
+fn the_tenant_beside_the_zone_is_sent_on_both_transports() {
+    const TENANT: &str = "0198f2aa-0000-7000-8000-000000000077";
+    let mut named = sample_request();
+    named.tenant = Some(TENANT.to_owned());
+    assert_eq!(
+        serde_json::to_value(&named).unwrap()["tenant"],
+        json!(TENANT)
+    );
+    assert_eq!(
+        crate::mapper::request_to_proto(&named).unwrap().tenant,
+        TENANT
+    );
+    let left = sample_request();
+    assert!(serde_json::to_value(&left).unwrap().get("tenant").is_none());
+    assert_eq!(crate::mapper::request_to_proto(&left).unwrap().tenant, "");
+}
+
 #[test]
 fn grpc_values_follow_the_servers_rule() {
     let ask = |value: serde_json::Value| {
@@ -510,7 +544,7 @@ async fn a_timeout_and_an_unreachable_plane_are_the_same_refusal_on_both_transpo
     for scheme in ["http", "grpc"] {
         for (port, code) in [
             (held, crate::Refusal::TIMEOUT),
-            (gone, crate::Refusal::UNREACHABLE),
+            (gone, crate::Refusal::CONNECT_FAILED),
         ] {
             let client = Client::with_options(
                 format!("{scheme}://127.0.0.1:{port}"),
@@ -531,4 +565,123 @@ async fn a_timeout_and_an_unreachable_plane_are_the_same_refusal_on_both_transpo
         }
     }
     drop(silent);
+}
+
+/// A loopback listener that hands every connection it accepts to `serve`, for the rest of the test.
+fn misbehaving(serve: fn(std::net::TcpStream)) -> u16 {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        for connection in listener.incoming().flatten() {
+            std::thread::spawn(move || serve(connection));
+        }
+    });
+    port
+}
+
+/// Reads what the client sends first, answers `answer` and closes.
+fn answer_and_close(mut connection: std::net::TcpStream, answer: &[u8]) {
+    use std::io::{Read, Write};
+    let _ = connection.set_read_timeout(Some(std::time::Duration::from_secs(5)));
+    let _ = connection.read(&mut [0; 4096]);
+    let _ = connection.write_all(answer);
+}
+
+#[tokio::test]
+async fn a_peer_that_closes_or_speaks_no_tls_is_the_same_refusal_on_both_transports() {
+    // BUG-0284: a peer that accepts and closes, cuts its answer short, or speaks plaintext to a
+    // TLS call never answers: the same refusal as a data plane that cannot be reached, on both
+    // transports.
+    let closing = misbehaving(drop);
+    let plaintext = misbehaving(|connection| {
+        answer_and_close(
+            connection,
+            b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+        );
+    });
+    let cut = misbehaving(|connection| {
+        answer_and_close(
+            connection,
+            b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 100\r\n\r\n{\"deci",
+        );
+    });
+    for endpoint in [
+        format!("http://127.0.0.1:{closing}"),
+        format!("grpc://127.0.0.1:{closing}"),
+        format!("https://127.0.0.1:{plaintext}"),
+        format!("grpcs://127.0.0.1:{plaintext}"),
+        format!("http://127.0.0.1:{cut}"),
+    ] {
+        let client = Client::with_options(
+            endpoint.clone(),
+            ClientOptions::default().with_timeout(std::time::Duration::from_secs(5)),
+        )
+        .unwrap();
+        let error = client.evaluate(&sample_request()).await.unwrap_err();
+        let Error::Refusal(refusal) = error else {
+            panic!("{endpoint}: not a refusal: {error:?}");
+        };
+        assert_eq!(
+            (
+                endpoint.as_str(),
+                refusal.error_class.as_str(),
+                refusal.code.as_str()
+            ),
+            (
+                endpoint.as_str(),
+                crate::Refusal::UNAVAILABLE,
+                crate::Refusal::CONNECT_FAILED
+            ),
+            "{refusal:?}"
+        );
+    }
+}
+
+/// An answer that does not read as the contract's is `malformed_response`, class `unavailable`,
+/// as in every Permguard SDK.
+#[tokio::test]
+async fn an_answer_that_does_not_read_is_a_malformed_response() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let router = Router::new().route(
+        "/access/v1/evaluation",
+        post(|| async { "not the contract's answer" }),
+    );
+    let http = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let client = Client::new(format!("http://127.0.0.1:{}", address.port())).unwrap();
+    let Error::Refusal(refusal) = client.evaluate(&sample_request()).await.unwrap_err() else {
+        panic!("a malformed answer is a refusal");
+    };
+    assert_eq!(
+        (refusal.error_class.as_str(), refusal.code.as_str()),
+        (
+            crate::Refusal::UNAVAILABLE,
+            crate::Refusal::MALFORMED_RESPONSE
+        )
+    );
+    http.abort();
+}
+
+/// An HTTP endpoint may name the path a gateway serves the Data Plane under: every call goes
+/// below it, its trailing `/` left out. A gRPC endpoint names no path.
+#[tokio::test]
+async fn an_http_endpoint_path_is_where_its_calls_go() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let state = HttpState::default();
+    let router = Router::new()
+        .route("/billing/access/v1/evaluation", post(http_evaluate))
+        .with_state(state.clone());
+    let http = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let client = Client::new(format!("http://127.0.0.1:{}/billing/", address.port())).unwrap();
+    assert!(client.evaluate(&sample_request()).await.unwrap().decision);
+    http.abort();
+    assert!(matches!(
+        Client::new("grpc://127.0.0.1:7443/billing"),
+        Err(Error::InvalidEndpoint(_))
+    ));
+    assert!(matches!(
+        Client::new("https://127.0.0.1:7443/billing?x=1"),
+        Err(Error::InvalidEndpoint(_))
+    ));
 }

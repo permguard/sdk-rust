@@ -70,8 +70,10 @@ pub struct Evaluation {
     pub action: ::core::option::Option<Action>,
     #[prost(message, optional, tag = "4")]
     pub context: ::core::option::Option<::prost_types::Struct>,
-    #[prost(string, tag = "6")]
-    pub request_id: ::prost::alloc::string::String,
+    /// Present means present: an empty one is refused as over HTTP, and an absent one names no
+    /// evaluation (BUG-0217). `optional` keeps the two apart on the wire.
+    #[prost(string, optional, tag = "6")]
+    pub request_id: ::core::option::Option<::prost::alloc::string::String>,
     /// Present — even with no entries — this replaces the request's defaults
     /// whole, exactly as `subject` and `context` do. Never merged key by key.
     /// Absent, the evaluation inherits them.
@@ -87,9 +89,11 @@ pub struct EvaluateRequest {
     pub zone: ::prost::alloc::string::String,
     #[prost(string, tag = "2")]
     pub ledger: ::prost::alloc::string::String,
-    /// Which of the ledger's profiles. `default` when empty.
-    #[prost(string, tag = "3")]
-    pub profile: ::prost::alloc::string::String,
+    /// Which of the ledger's profiles. `default` when absent. A stated profile
+    /// names one, even when empty: an empty one is refused `profile_unknown`,
+    /// naming the ledger's profiles, as over HTTP (BUG-0012).
+    #[prost(string, optional, tag = "3")]
+    pub profile: ::core::option::Option<::prost::alloc::string::String>,
     /// The defaults every evaluation inherits.
     #[prost(message, optional, tag = "4")]
     pub subject: ::core::option::Option<Entity>,
@@ -123,10 +127,17 @@ pub struct EvaluateRequest {
         PartitionInput,
     >,
     /// Asks for a signed response: base64url without padding, 16 to 64 bytes.
-    /// Empty asks for none. A plane that cannot sign refuses rather than answer
+    /// Absent asks for none; present and empty is refused, as over REST
+    /// (DEC-0019, BUG-0209). A plane that cannot sign refuses rather than answer
     /// unsigned.
-    #[prost(string, tag = "14")]
-    pub request_nonce: ::prost::alloc::string::String,
+    #[prost(string, optional, tag = "14")]
+    pub request_nonce: ::core::option::Option<::prost::alloc::string::String>,
+    /// The tenant the zone belongs to: `administration`, `application` or a UUID
+    /// in lower case; `application` when empty. The zone and the ledger are
+    /// looked for among that tenant's alone: one of another tenant is, to this
+    /// request, one the plane does not serve.
+    #[prost(string, tag = "15")]
+    pub tenant: ::prost::alloc::string::String,
 }
 /// The two audiences of one reason.
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
@@ -293,48 +304,6 @@ pub struct ResponseSigning {
     #[prost(uint32, tag = "3")]
     pub clock_skew_seconds: u32,
 }
-#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
-pub struct GetTemporalSignersRequest {
-    #[prost(string, tag = "1")]
-    pub zone: ::prost::alloc::string::String,
-    #[prost(string, tag = "2")]
-    pub ledger: ::prost::alloc::string::String,
-    /// Inclusive offset range; leave both zero for the whole history.
-    #[prost(uint64, tag = "3")]
-    pub from_seq: u64,
-    #[prost(uint64, tag = "4")]
-    pub until_seq: u64,
-}
-/// One stretch of the journal and the key that signed it.
-#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
-pub struct TemporalSignerSpan {
-    #[prost(uint64, tag = "1")]
-    pub from_seq: u64,
-    #[prost(string, tag = "2")]
-    pub kid: ::prost::alloc::string::String,
-    /// The public key itself, as this plane publishes it: a JWK, as JSON.
-    #[prost(bytes = "vec", tag = "3")]
-    pub jwk: ::prost::alloc::vec::Vec<u8>,
-}
-#[derive(Clone, PartialEq, ::prost::Message)]
-pub struct GetTemporalSignersResponse {
-    /// The producer identity this plane writes its streams under.
-    #[prost(string, tag = "1")]
-    pub producer_class: ::prost::alloc::string::String,
-    #[prost(string, tag = "2")]
-    pub producer: ::prost::alloc::string::String,
-    #[prost(string, tag = "3")]
-    pub instance: ::prost::alloc::string::String,
-    /// This plane's own watermarks: durable, then signed, then acknowledged.
-    #[prost(uint64, tag = "4")]
-    pub durable_through: u64,
-    #[prost(uint64, tag = "5")]
-    pub signed_through: u64,
-    #[prost(uint64, tag = "6")]
-    pub acked_through: u64,
-    #[prost(message, repeated, tag = "7")]
-    pub spans: ::prost::alloc::vec::Vec<TemporalSignerSpan>,
-}
 /// Which policy store an occurrence belongs to.
 ///
 /// In the payload, never the URL — the same rule the stateless interface
@@ -350,6 +319,12 @@ pub struct EventStore {
     /// profile of this interface's type.
     #[prost(string, tag = "3")]
     pub profile: ::prost::alloc::string::String,
+    /// The tenant the zone belongs to: `administration`, `application` or a UUID
+    /// in lower case; `application` when empty. The zone and the ledger are
+    /// looked for among that tenant's alone: one of another tenant is, to this
+    /// submission, one the plane does not serve.
+    #[prost(string, tag = "4")]
+    pub tenant: ::prost::alloc::string::String,
 }
 /// The typed occurrence: which registered contract it is, and its payload.
 ///
@@ -1247,38 +1222,6 @@ pub mod temporal_policy_decision_point_client {
                 );
             self.inner.unary(req, path, codec).await
         }
-        /// This plane's own journal watermarks and signer history for one ledger —
-        /// which key signed which stretch, public keys included. The same document
-        /// the HTTP binding serves at `/temporal/v1alpha1/zones/{zone}/ledgers/{ledger}/signers`.
-        pub async fn get_signers(
-            &mut self,
-            request: impl tonic::IntoRequest<super::GetTemporalSignersRequest>,
-        ) -> std::result::Result<
-            tonic::Response<super::GetTemporalSignersResponse>,
-            tonic::Status,
-        > {
-            self.inner
-                .ready()
-                .await
-                .map_err(|e| {
-                    tonic::Status::unknown(
-                        format!("Service was not ready: {}", e.into()),
-                    )
-                })?;
-            let codec = tonic_prost::ProstCodec::default();
-            let path = http::uri::PathAndQuery::from_static(
-                "/permguard.data.v1.TemporalPolicyDecisionPoint/GetSigners",
-            );
-            let mut req = request.into_request();
-            req.extensions_mut()
-                .insert(
-                    GrpcMethod::new(
-                        "permguard.data.v1.TemporalPolicyDecisionPoint",
-                        "GetSigners",
-                    ),
-                );
-            self.inner.unary(req, path, codec).await
-        }
     }
 }
 /// Generated server implementations.
@@ -1310,16 +1253,6 @@ pub mod temporal_policy_decision_point_server {
             request: tonic::Request<super::GetTemporalConfigurationRequest>,
         ) -> std::result::Result<
             tonic::Response<super::GetTemporalConfigurationResponse>,
-            tonic::Status,
-        >;
-        /// This plane's own journal watermarks and signer history for one ledger —
-        /// which key signed which stretch, public keys included. The same document
-        /// the HTTP binding serves at `/temporal/v1alpha1/zones/{zone}/ledgers/{ledger}/signers`.
-        async fn get_signers(
-            &self,
-            request: tonic::Request<super::GetTemporalSignersRequest>,
-        ) -> std::result::Result<
-            tonic::Response<super::GetTemporalSignersResponse>,
             tonic::Status,
         >;
     }
@@ -1488,55 +1421,6 @@ pub mod temporal_policy_decision_point_server {
                     let inner = self.inner.clone();
                     let fut = async move {
                         let method = GetTemporalConfigurationSvc(inner);
-                        let codec = tonic_prost::ProstCodec::default();
-                        let mut grpc = tonic::server::Grpc::new(codec)
-                            .apply_compression_config(
-                                accept_compression_encodings,
-                                send_compression_encodings,
-                            )
-                            .apply_max_message_size_config(
-                                max_decoding_message_size,
-                                max_encoding_message_size,
-                            );
-                        let res = grpc.unary(method, req).await;
-                        Ok(res)
-                    };
-                    Box::pin(fut)
-                }
-                "/permguard.data.v1.TemporalPolicyDecisionPoint/GetSigners" => {
-                    #[allow(non_camel_case_types)]
-                    struct GetSignersSvc<T: TemporalPolicyDecisionPoint>(pub Arc<T>);
-                    impl<
-                        T: TemporalPolicyDecisionPoint,
-                    > tonic::server::UnaryService<super::GetTemporalSignersRequest>
-                    for GetSignersSvc<T> {
-                        type Response = super::GetTemporalSignersResponse;
-                        type Future = BoxFuture<
-                            tonic::Response<Self::Response>,
-                            tonic::Status,
-                        >;
-                        fn call(
-                            &mut self,
-                            request: tonic::Request<super::GetTemporalSignersRequest>,
-                        ) -> Self::Future {
-                            let inner = Arc::clone(&self.0);
-                            let fut = async move {
-                                <T as TemporalPolicyDecisionPoint>::get_signers(
-                                        &inner,
-                                        request,
-                                    )
-                                    .await
-                            };
-                            Box::pin(fut)
-                        }
-                    }
-                    let accept_compression_encodings = self.accept_compression_encodings;
-                    let send_compression_encodings = self.send_compression_encodings;
-                    let max_decoding_message_size = self.max_decoding_message_size;
-                    let max_encoding_message_size = self.max_encoding_message_size;
-                    let inner = self.inner.clone();
-                    let fut = async move {
-                        let method = GetSignersSvc(inner);
                         let codec = tonic_prost::ProstCodec::default();
                         let mut grpc = tonic::server::Grpc::new(codec)
                             .apply_compression_config(

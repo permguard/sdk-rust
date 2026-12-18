@@ -19,9 +19,12 @@ const MAXIMUM_EXACT_INTEGER: u64 = 9_007_199_254_740_992;
 
 pub(crate) fn request_to_proto(source: &EvaluateRequest) -> Result<proto::EvaluateRequest, Error> {
     Ok(proto::EvaluateRequest {
+        tenant: source.tenant.clone().unwrap_or_default(),
         zone: source.zone.clone(),
         ledger: source.ledger.clone(),
-        profile: source.profile.clone().unwrap_or_default(),
+        // A set profile or nonce is sent even when empty, as over HTTP: the plane refuses an empty
+        // one rather than take it for none (BUG-0355).
+        profile: source.profile.clone(),
         subject: source.subject.as_ref().map(entity_to_proto).transpose()?,
         resource: source.resource.as_ref().map(entity_to_proto).transpose()?,
         action: source.action.as_ref().map(action_to_proto).transpose()?,
@@ -42,7 +45,7 @@ pub(crate) fn request_to_proto(source: &EvaluateRequest) -> Result<proto::Evalua
         ),
         request_id: source.request_id.clone().unwrap_or_default(),
         partition_inputs: inputs_to_proto(&source.partition_inputs)?,
-        request_nonce: source.request_nonce.clone().unwrap_or_default(),
+        request_nonce: source.request_nonce.clone(),
     })
 }
 
@@ -67,7 +70,7 @@ fn evaluation_to_proto(source: &Evaluation) -> Result<proto::Evaluation, Error> 
         resource: source.resource.as_ref().map(entity_to_proto).transpose()?,
         action: source.action.as_ref().map(action_to_proto).transpose()?,
         context: source.context.as_ref().map(map_to_proto).transpose()?,
-        request_id: source.request_id.clone().unwrap_or_default(),
+        request_id: source.request_id.clone(),
         partition_inputs: source
             .partition_inputs
             .as_ref()

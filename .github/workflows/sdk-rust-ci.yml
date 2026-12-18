@@ -26,8 +26,8 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y protobuf-compiler
 
-      - name: pdp.proto is the one PERMGUARD_CONTRACT names
-        run: bash scripts/check-contract.sh proto/pdp.proto
+      - name: pdp.proto and the shared vectors are the ones PERMGUARD_CONTRACT names
+        run: bash scripts/check-contract.sh
 
       - name: Verify the committed gRPC bindings are current
         run: |

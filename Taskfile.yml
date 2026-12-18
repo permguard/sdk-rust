@@ -29,6 +29,11 @@ tasks:
       - cargo clippy --all-targets --all-features --locked -- -D warnings
       - cargo test --all-targets --locked
 
+  check:contract:
+    desc: Check that proto/pdp.proto and tests/vectors are the contracts PERMGUARD_CONTRACT pins.
+    cmds:
+      - bash scripts/check-contract.sh
+
   package:
     desc: Verify the crate that would be published to crates.io.
     cmds:

@@ -1,9 +1,10 @@
 # Copyright (c) 2022 Nitro Agility S.r.l.
 # SPDX-License-Identifier: Apache-2.0
 
-# The SDK speaks the contract of the Permguard release PERMGUARD_CONTRACT pins, and works against
-# that release's data plane (BUG-0077). It runs on every push and pull request, not only on a
-# release, so a drift is seen when it is made.
+# The SDK speaks the contracts of the Permguard commit or release PERMGUARD_CONTRACT pins, and works
+# against that Permguard, built from its source, with the credential the specification gives a
+# client: its Data Plane in mTLS (`cnf.x5t#S256`) and in TLS (`cnf.jkt` and DPoP). It runs on every
+# push and pull request, not only on a release, so a drift is seen when it is made.
 
 name: Contract
 
@@ -17,26 +18,47 @@ permissions:
 
 jobs:
   contract:
-    name: The contract is the pinned release's
+    name: The contracts are the pinned Permguard's
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - name: pdp.proto is the one PERMGUARD_CONTRACT names
-        run: bash scripts/check-contract.sh proto/pdp.proto
+      - name: pdp.proto and the shared vectors are the ones PERMGUARD_CONTRACT names
+        run: bash scripts/check-contract.sh
 
   e2e:
-    name: Against a real data plane
+    name: Against a real Permguard (${{ matrix.listener }})
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        listener: [mtls, tls]
     steps:
       - uses: actions/checkout@v4
+      - name: The pinned Permguard
+        id: pinned
+        run: echo "ref=$(tr -d '[:space:]' < PERMGUARD_CONTRACT)" >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@v4
+        with:
+          repository: permguard/permguard
+          ref: ${{ steps.pinned.outputs.ref }}
+          path: permguard
       - uses: dtolnay/rust-toolchain@stable
-      - name: The pinned release, serving a ledger
-        run: echo "E2E_DIR=$(bash scripts/e2e-server.sh "$RUNNER_TEMP/permguard")" >> "$GITHUB_ENV"
-      - name: Permit, deny, batch and refusals over HTTP and gRPC
+      - name: Install protoc
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y protobuf-compiler
+      - name: Build the all-in-one and the CLI
+        working-directory: permguard
+        run: cargo build --locked -p permguard-all-in-one -p permguard-cli
+      - name: The all-in-one, serving a ledger
         env:
-          E2E_HTTP: http://127.0.0.1:7443
-          E2E_GRPC: grpc://127.0.0.1:7443
+          E2E_SOURCE: ${{ github.workspace }}/permguard
+          E2E_BIN: ${{ github.workspace }}/permguard/target/debug
+        run: |
+          nohup bash scripts/e2e-server.sh ${{ matrix.listener }} "$RUNNER_TEMP/permguard" > "$RUNNER_TEMP/server.log" 2>&1 &
+          bash scripts/e2e-ledger.sh "$RUNNER_TEMP/permguard" >> "$GITHUB_ENV"
+      - name: Permit, deny, batch, refusals and signed responses over HTTP and gRPC
         run: cargo test --locked --test e2e -- --ignored --nocapture
       - name: The server's log
         if: failure()
-        run: tail -100 "$RUNNER_TEMP/permguard/server.log"
+        run: tail -100 "$RUNNER_TEMP/server.log"

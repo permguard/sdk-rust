@@ -4,7 +4,8 @@
 use serde::Deserialize;
 use thiserror::Error;
 
-/// A structured PDP error. A deny is a successful response, not a refusal.
+/// A structured Permguard error, its code one of Permguard's stable codes (`codes.json`). A deny
+/// is a successful response, not a refusal.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Error)]
 #[error("{code}: {message}")]
 pub struct Refusal {
@@ -24,12 +25,37 @@ pub struct Refusal {
 
 impl Refusal {
     /// The class of a call that failed in the client, the same on HTTP and gRPC and in every
-    /// Permguard SDK (BUG-0284).
+    /// Permguard SDK.
     pub const UNAVAILABLE: &'static str = "unavailable";
-    /// The code of a call whose timeout passed before the data plane answered.
+    /// The class of a request the client refuses before sending it.
+    pub const VALIDATION: &'static str = "validation";
+    /// The class of a token the client refuses, or a Plane's denial for its credential.
+    pub const AUTHORIZATION: &'static str = "authorization";
+    /// The class of a server that is reached but is not the one the client expects.
+    pub const CONFLICT: &'static str = "conflict";
+    /// A call whose timeout passed before the server answered.
     pub const TIMEOUT: &'static str = "timeout";
-    /// The code of a call that could not reach the data plane.
-    pub const UNREACHABLE: &'static str = "unreachable";
+    /// A call that could not reach the server, or whose answer never arrived.
+    pub const CONNECT_FAILED: &'static str = "connect_failed";
+    /// An answer that does not read as the contract's: a Data Plane's answer, the Platform Plane's
+    /// document or the Authority Plane's token answer (`client.MALFORMED_RESPONSE`).
+    pub const MALFORMED_RESPONSE: &'static str = "malformed_response";
+    /// An answer that is not the contract's, with its HTTP status.
+    pub const HTTP_STATUS: &'static str = "http_status";
+    /// A text that is not an identifier, a prefix, a reference or a resource in its canonical form.
+    pub const INVALID_ARGUMENT: &'static str = "invalid_argument";
+    /// A text that is not a selector in its native form.
+    pub const INVALID_SELECTOR: &'static str = "invalid_selector";
+    /// A listener asks for a client certificate, and the credential has none to show.
+    pub const TLS_CLIENT_CERTIFICATE_REQUIRED: &'static str = "tls_client_certificate_required";
+    /// A server whose certificate names another identifier than the one the client expects.
+    pub const IDENTITY_MISMATCH: &'static str = "identity_mismatch";
+    /// A token the client did not ask for, or one a Plane does not accept.
+    pub const UNAUTHENTICATED: &'static str = "unauthenticated";
+    /// A DPoP proof without the server's current nonce (RFC 9449, section 8).
+    pub const USE_DPOP_NONCE: &'static str = "use_dpop_nonce";
+    /// A DPoP proof that does not verify, or a token the Authority Plane binds only to a key.
+    pub const INVALID_DPOP_PROOF: &'static str = "invalid_dpop_proof";
 
     pub(crate) fn client_failure(code: &str, message: String) -> Self {
         Self {
@@ -38,6 +64,25 @@ impl Refusal {
             message,
             http_status: None,
             grpc_status: None,
+        }
+    }
+
+    /// An answer that does not read as the contract's: class `unavailable`, `malformed_response`.
+    pub(crate) fn malformed(message: String) -> Self {
+        Self::client_failure(Self::MALFORMED_RESPONSE, message)
+    }
+
+    pub(crate) fn validation(code: &str, message: String) -> Self {
+        Self {
+            error_class: Self::VALIDATION.to_owned(),
+            ..Self::client_failure(code, message)
+        }
+    }
+
+    pub(crate) fn unauthenticated(message: String) -> Self {
+        Self {
+            error_class: Self::AUTHORIZATION.to_owned(),
+            ..Self::client_failure(Self::UNAUTHENTICATED, message)
         }
     }
 }
@@ -49,6 +94,8 @@ pub enum Error {
     InvalidEndpoint(String),
     #[error("invalid client option: {0}")]
     InvalidOption(String),
+    #[error("invalid Permguard credential: {0}")]
+    Credential(String),
     #[error("invalid JSON value for gRPC: {0}")]
     InvalidValue(String),
     #[error("Permguard HTTP transport failed: {0}")]
