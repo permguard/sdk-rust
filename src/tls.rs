@@ -19,7 +19,7 @@ use rustls::pki_types::pem::PemObject as _;
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
 use rustls::sign::CertifiedKey;
 use rustls::{DigitallySignedStruct, RootCertStore};
-use x509_parser::prelude::{FromDer as _, X509Certificate};
+use x509_parser::prelude::{FromDer as _, GeneralName, X509Certificate};
 
 use crate::credentials::Attested;
 use crate::error::{Error, Refusal};
@@ -72,6 +72,53 @@ impl Roots {
         let roots = Self { certificates };
         roots.store()?;
         Ok(roots)
+    }
+
+    /// Refuses, in the CA file `file` whose text is `pem`, a certificate that does not read and an
+    /// authority whose name constraints state a URI subtree, permitted or excluded
+    /// (`req1-iam-community.md` Attestation, 1. Create the CA, as the server's own check): rustls
+    /// refuses every certificate with a URI SAN under a URI subtree (`NameConstraintViolation`),
+    /// so no Plane serving its attestation could be reached. Never stripped, never skipped.
+    pub(crate) fn check_no_uri_subtree(file: &std::path::Path, pem: &[u8]) -> Result<(), Error> {
+        for certificate in CertificateDer::pem_slice_iter(pem) {
+            let Ok(certificate) = certificate else {
+                // `of` refuses a PEM that does not read.
+                continue;
+            };
+            let (_, read) = X509Certificate::from_der(certificate.as_ref()).map_err(|error| {
+                Error::InvalidOption(format!(
+                    "the CA file {} holds a certificate that does not read: {error}",
+                    file.display()
+                ))
+            })?;
+            let constraints = read.name_constraints().map_err(|error| {
+                Error::InvalidOption(format!(
+                    "the CA file {}: the name constraints of `{}` do not read: {error}",
+                    file.display(),
+                    read.subject()
+                ))
+            })?;
+            let names_a_uri = constraints.is_some_and(|constraints| {
+                constraints
+                    .value
+                    .permitted_subtrees
+                    .iter()
+                    .chain(&constraints.value.excluded_subtrees)
+                    .flatten()
+                    .any(|subtree| matches!(subtree.base, GeneralName::URI(_)))
+            });
+            if names_a_uri {
+                return Err(Error::InvalidOption(format!(
+                    "the CA file {}: `{}` constrains URI names, which TLS clients cannot verify: \
+                     every certificate with a URI SAN under it is refused, so no Plane serving its \
+                     attestation could be reached; limit the CA with a DNS subtree, \
+                     `nameConstraints=critical,permitted;DNS:<domain>`",
+                    file.display(),
+                    read.subject()
+                )));
+            }
+        }
+        Ok(())
     }
 
     fn store(&self) -> Result<RootCertStore, Error> {

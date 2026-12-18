@@ -202,6 +202,9 @@ let configuration = client.get_configuration().await?;
 An endpoint's host may be a name, an IPv4 address, or an IPv6 address in brackets: `grpc://[::1]:7443`.
 An `http://` or `https://` endpoint may also name a path, where a gateway serves the data plane: `https://gateway.acme.example/billing` sends every call below `/billing`, and its DPoP proofs name that URL; a `grpc://` or `grpcs://` endpoint names none.
 
+`with_ca_file` refuses, with `InvalidOption` when the client is built, a file holding a certificate that does not read or an authority whose name constraints state a URI subtree, permitted or excluded.
+TLS clients cannot verify a certificate under a URI subtree, so limit the CA with a DNS subtree instead, `nameConstraints=critical,permitted;DNS:<domain>`, as the server asks of an attestation CA.
+
 `get_configuration` reads the data plane's discovery document.
 The client is cheap to clone and reuses its HTTP pool or gRPC channel: create it once and share it.
 

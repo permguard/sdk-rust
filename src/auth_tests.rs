@@ -67,8 +67,14 @@ struct Issued {
 
 impl Ca {
     fn new() -> Self {
+        Self::shaped(|_| {})
+    }
+
+    /// A CA whose parameters `shape` changes first: the name constraints it states.
+    fn shaped(shape: impl FnOnce(&mut CertificateParams)) -> Self {
         let mut params = CertificateParams::new(Vec::<String>::new()).unwrap();
         params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+        shape(&mut params);
         let key = KeyPair::generate().unwrap();
         let pem = params.self_signed(&key).unwrap().pem();
         Self { params, key, pem }
@@ -564,7 +570,16 @@ impl Lab {
 
     /// The same, the Planes' certificate naming `identifier` as its URI SAN, or none.
     async fn serving(name: &str, data_plane: ClientAuth, identifier: Option<&str>) -> Self {
-        let ca = Ca::new();
+        Self::serving_under(name, data_plane, identifier, Ca::new()).await
+    }
+
+    /// The same, under `ca`.
+    async fn serving_under(
+        name: &str,
+        data_plane: ClientAuth,
+        identifier: Option<&str>,
+        ca: Ca,
+    ) -> Self {
         let server = ca.issue(
             &["localhost"],
             identifier,
@@ -1131,6 +1146,75 @@ fn the_resource_and_the_given_token_are_checked_when_the_client_is_built() {
         )
         .is_ok()
     );
+}
+
+/// The critical name constraints extension of one URI subtree, permitted (`[0]`) or excluded
+/// (`[1]`), of `host`: rcgen states no URI subtree, so its DER is written here, every length below
+/// 128.
+fn uri_subtree(list: u8, host: &str) -> rcgen::CustomExtension {
+    let tlv = |tag: u8, content: &[u8]| -> Vec<u8> {
+        [&[tag, u8::try_from(content.len()).unwrap()][..], content].concat()
+    };
+    let constraints = tlv(0x30, &tlv(list, &tlv(0x30, &tlv(0x86, host.as_bytes()))));
+    let mut extension = rcgen::CustomExtension::from_oid_content(&[2, 5, 29, 30], constraints);
+    extension.set_criticality(true);
+    extension
+}
+
+/// Attestation, 1. Create the CA (D-1141): a CA file holding an authority that constrains URI
+/// names, permitted or excluded, is refused before any connection, naming the file and the DNS
+/// form; a CA constrained to DNS names is trusted as any other, and a call goes through it.
+#[tokio::test]
+async fn a_ca_file_that_constrains_uri_names_is_refused() {
+    for list in [0xa0, 0xa1] {
+        let ca = Ca::shaped(|params| params.custom_extensions.push(uri_subtree(list, "acme.com")));
+        let file = directory("uri-ca").join("ca.pem");
+        std::fs::write(&file, &ca.pem).unwrap();
+        for endpoint in ["https://localhost:7443", "grpcs://localhost:7443"] {
+            let Err(refused) =
+                Client::with_options(endpoint, ClientOptions::default().with_ca_file(&file))
+            else {
+                panic!("{endpoint}: a CA constraining URI names is refused");
+            };
+            assert!(matches!(refused, Error::InvalidOption(_)), "{refused}");
+            let message = refused.to_string();
+            for says in [
+                file.display().to_string().as_str(),
+                "constrains URI names",
+                "DNS:<domain>",
+            ] {
+                assert!(message.contains(says), "{message}");
+            }
+        }
+        let _ = std::fs::remove_dir_all(file.parent().unwrap());
+    }
+    // The listeners' certificate names `localhost`, inside the DNS subtree, and the data plane's
+    // identifier as its URI SAN, which a DNS subtree leaves alone: proved with the identifier
+    // expected, over HTTP and gRPC.
+    let ca = Ca::shaped(|params| {
+        params.name_constraints = Some(rcgen::NameConstraints {
+            permitted_subtrees: vec![rcgen::GeneralSubtree::DnsName("localhost".to_owned())],
+            excluded_subtrees: Vec::new(),
+        });
+    });
+    let lab = Lab::serving_under("dns-ca", ClientAuth::None, Some(DATA_PLANE), ca).await;
+    let credentials = lab.attestation(&rcgen::PKCS_ECDSA_P256_SHA256, false);
+    for endpoint in [lab.http.clone(), lab.grpc.clone()] {
+        let client = Client::with_options(
+            &endpoint,
+            ClientOptions::default()
+                .with_ca_file(lab.files.join("ca.pem"))
+                .with_platform_endpoint(&lab.authority_url)
+                .with_resource(DATA_PLANE)
+                .with_credentials(credentials.clone())
+                .with_expect_identifier(),
+        )
+        .unwrap();
+        assert!(
+            client.evaluate(&ask()).await.unwrap().decision,
+            "{endpoint}"
+        );
+    }
 }
 
 /// SDKs (`expect_identifier`): a client that expects its Data Plane's identifier reaches it only

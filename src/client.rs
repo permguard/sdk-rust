@@ -82,7 +82,9 @@ impl ClientOptions {
     }
 
     /// Trusts the authorities whose PEM certificates `file` holds, and only those, for every
-    /// server the client reaches. The file is read when the client is built.
+    /// server the client reaches. The file is read when the client is built; a certificate that
+    /// does not read, or an authority that constrains URI names, which TLS clients cannot verify,
+    /// is refused then, naming the DNS form to use.
     #[must_use]
     pub fn with_ca_file(mut self, file: impl Into<PathBuf>) -> Self {
         self.ca_file = Some(file.into());
@@ -238,9 +240,13 @@ impl Client {
             )));
         }
         let ca = match &options.ca_file {
-            Some(file) => vec![std::fs::read(file).map_err(|error| {
-                Error::InvalidOption(format!("reading the CA file {}: {error}", file.display()))
-            })?],
+            Some(file) => {
+                let pem = std::fs::read(file).map_err(|error| {
+                    Error::InvalidOption(format!("reading the CA file {}: {error}", file.display()))
+                })?;
+                Roots::check_no_uri_subtree(file, &pem)?;
+                vec![pem]
+            }
             None => Vec::new(),
         };
         let roots = Roots::of(ca)?;
