@@ -30,6 +30,8 @@ pub enum Kind {
     Host,
     Application,
     TenantPlane,
+    /// An unfederated Host: named by its `host_id`, as a Host is, and admitted nowhere a Host is.
+    InfrastructureHost,
 }
 
 /// Whether a kind's identifiers take a name.
@@ -44,7 +46,7 @@ pub enum Naming {
 }
 
 impl Kind {
-    const ALL: [Kind; 9] = [
+    const ALL: [Kind; 10] = [
         Kind::PlatformPlane,
         Kind::AuthorityPlane,
         Kind::AuditPlane,
@@ -54,6 +56,7 @@ impl Kind {
         Kind::Host,
         Kind::Application,
         Kind::TenantPlane,
+        Kind::InfrastructureHost,
     ];
 
     /// The kind's segment.
@@ -68,6 +71,7 @@ impl Kind {
             Kind::Host => "host",
             Kind::Application => "application",
             Kind::TenantPlane => "tenant-plane",
+            Kind::InfrastructureHost => "infrastructure-host",
         }
     }
 
@@ -76,7 +80,11 @@ impl Kind {
         match self {
             Kind::PlatformPlane | Kind::AuthorityPlane | Kind::TenantPlane => Naming::Never,
             Kind::AuditPlane | Kind::InventoryPlane => Naming::Successor,
-            Kind::ControlPlane | Kind::DataPlane | Kind::Host | Kind::Application => Naming::Always,
+            Kind::ControlPlane
+            | Kind::DataPlane
+            | Kind::Host
+            | Kind::InfrastructureHost
+            | Kind::Application => Naming::Always,
         }
     }
 
@@ -89,7 +97,7 @@ impl Kind {
             Kind::InventoryPlane => Some(10443),
             Kind::ControlPlane => Some(6443),
             Kind::DataPlane => Some(7443),
-            Kind::Host | Kind::Application | Kind::TenantPlane => None,
+            Kind::Host | Kind::InfrastructureHost | Kind::Application | Kind::TenantPlane => None,
         }
     }
 
@@ -591,7 +599,9 @@ fn identifier_of(org: &str, segments: &[&str]) -> Option<Identifier> {
             });
         }
         (_, [name]) => {
-            if kind.naming() == Naming::Never || (kind == Kind::Host && !is_uuid(name)) {
+            if kind.naming() == Naming::Never
+                || (matches!(kind, Kind::Host | Kind::InfrastructureHost) && !is_uuid(name))
+            {
                 return None;
             }
             (None, None, name)
