@@ -11,8 +11,12 @@
 //! | `exchange_assertion`   | `private_key_jwt`: the JWT as a client assertion, no certificate shown | `cnf.jkt`, `DPoP`, always with a proof               |
 //!
 //! The Authority Plane's address and the `iss` of its tokens are read in the Platform Plane's
-//! document at `PERMGUARD_PLATFORM_ENDPOINT`, again every `platform.refresh`; while it cannot be
-//! read, the document held serves. A token is kept only when it is what was asked: an access token
+//! document at `PERMGUARD_PLATFORM_ENDPOINT`, again every `platform.refresh`, a document read
+//! applying at once; while it cannot be read, the document held serves. The client checks of the
+//! document what the specification asks a client, the same in every Permguard SDK: its `version`,
+//! 1, and the Authority Plane's `url`, an `https://` address, and `issuer`; every other member, the
+//! Platform Plane's identifier, the org and partition, the Audit and Inventory Planes, the
+//! infrastructure's sources and the digest, is a Host's and is ignored. A token is kept only when it is what was asked: an access token
 //! of the scheme asked, bound as asked, for the destination asked, from the issuer the Platform
 //! Plane publishes; none outlives the certificate shown. Nothing here prints a token or a JWT.
 
@@ -28,7 +32,7 @@ use tokio::sync::Mutex;
 use crate::auth::now;
 use crate::credential::{Binding, Certificate, ProofKey, Token, TokenType, compact_jws};
 use crate::error::{Error, Refusal};
-use crate::identifier::{Identifier, Kind};
+use crate::identifier::Identifier;
 use crate::tls::Roots;
 
 /// The Platform Plane's discovery document.
@@ -50,17 +54,15 @@ struct AuthorityPlane {
     read_at: u64,
 }
 
+/// The members of the Platform Plane's document a client checks; every other is ignored.
 #[derive(Deserialize)]
 struct Platform {
     version: u64,
-    org: String,
-    partition: String,
     authority: PlatformAuthority,
 }
 
 #[derive(Deserialize)]
 struct PlatformAuthority {
-    identifier: String,
     url: String,
     issuer: String,
 }
@@ -111,7 +113,6 @@ impl Authority {
     async fn authority(
         &self,
         state: &mut AuthorityState,
-        resource: &Identifier,
         now: u64,
     ) -> Result<AuthorityPlane, Error> {
         if let Some(held) = &state.authority {
@@ -119,7 +120,7 @@ impl Authority {
                 return Ok(held.clone());
             }
         }
-        match self.read_platform(resource, now).await {
+        match self.read_platform(now).await {
             Ok(read) => {
                 state.authority = Some(read.clone());
                 Ok(read)
@@ -133,11 +134,7 @@ impl Authority {
         }
     }
 
-    async fn read_platform(
-        &self,
-        resource: &Identifier,
-        now: u64,
-    ) -> Result<AuthorityPlane, Error> {
+    async fn read_platform(&self, now: u64) -> Result<AuthorityPlane, Error> {
         let platform = self.platform.as_deref().ok_or_else(|| {
             Error::InvalidOption(format!(
                 "a credential that exchanges at the token endpoint needs the Platform Plane, \
@@ -164,31 +161,16 @@ impl Authority {
                 document.version
             )));
         }
-        let authority = Identifier::parse(&document.authority.identifier)
-            .map_err(|refusal| wrong(refusal.message))?;
-        if authority.kind() != Kind::AuthorityPlane
-            || authority.org() != document.org
-            || authority.partition().to_string() != document.partition
-        {
-            return Err(wrong(format!(
-                "{authority} is not the Authority Plane of {}/{}",
-                document.org, document.partition
-            )));
-        }
-        if resource.org() != document.org || resource.partition().to_string() != document.partition
-        {
-            return Err(Error::InvalidOption(format!(
-                "the resource {resource} is not of the Platform Plane's partition, {}/{}: its \
-                 tokens would be asked of another installation",
-                document.org, document.partition
-            )));
-        }
         if document.authority.issuer.is_empty() {
             return Err(wrong("the Authority Plane has no issuer".to_owned()));
         }
         Ok(AuthorityPlane {
-            url: https_base("the Authority Plane's url", &document.authority.url)
-                .map_err(|error| wrong(error.to_string()))?,
+            url: authority_base(&document.authority.url).ok_or_else(|| {
+                wrong(format!(
+                    "the Authority Plane's url {:?} is not an https:// address",
+                    document.authority.url
+                ))
+            })?,
             issuer: document.authority.issuer,
             read_at: now,
         })
@@ -285,7 +267,7 @@ impl TokenEndpoint {
         let authority = &self.authority;
         let mut state = authority.state.lock().await;
         let now = now();
-        let plane = authority.authority(&mut state, &self.resource, now).await?;
+        let plane = authority.authority(&mut state, now).await?;
         let url = token_url(&plane.url);
         form.insert(0, ("grant_type", "client_credentials".to_owned()));
         form.push(("resource", self.resource.to_string()));
@@ -466,6 +448,14 @@ fn token_refusal(status: u16, body: &[u8]) -> Refusal {
 }
 
 /// An `https://` address with no path, query or credentials, written without a trailing `/`.
+/// The Authority Plane's address as the Platform Plane's document gives it, an `https://` address
+/// with a host, without its trailing `/`; `None` for anything else.
+fn authority_base(url: &str) -> Option<String> {
+    let parsed = reqwest::Url::parse(url).ok()?;
+    (parsed.scheme() == "https" && parsed.host_str().is_some_and(|host| !host.is_empty()))
+        .then(|| url.trim_end_matches('/').to_owned())
+}
+
 pub(crate) fn https_base(what: &str, url: &str) -> Result<String, Error> {
     let parsed = reqwest::Url::parse(url).map_err(|_| {
         Error::InvalidOption(format!(

@@ -305,12 +305,23 @@ struct AuthorityState {
     issuer: Option<String>,
     /// A status every token request is answered with, `invalid_client` for a 401.
     refuse: Option<StatusCode>,
+    /// The Platform Plane's document served in place of the lab's, `{url}` its Authority Plane.
+    document: Option<Value>,
 }
 
 type Shared<T> = Arc<Mutex<T>>;
 
 async fn platform(State(state): State<Shared<AuthorityState>>) -> Json<Value> {
-    let url = state.lock().unwrap().url.clone();
+    let (url, document) = {
+        let state = state.lock().unwrap();
+        (state.url.clone(), state.document.clone())
+    };
+    if let Some(document) = document {
+        return Json(
+            serde_json::from_str(&document.to_string().replace("{url}", &url))
+                .expect("the document served"),
+        );
+    }
     Json(json!({
         "version": 1,
         "platform": "permguard://acme.com/global/eu-west-1/platform-plane",
@@ -1433,26 +1444,91 @@ async fn a_token_not_asked_for_is_refused_and_an_expired_certificate_asks_none()
     assert_eq!(lab.issued().len(), issued);
 }
 
-/// A Data Plane of another partition than the Platform Plane's is refused before any token.
+/// D-G6-5 (SDKs, Platform Plane, Version): a client checks of the Platform Plane's document what
+/// the specification asks a client, the same in every SDK: its `version`, 1, and the Authority
+/// Plane's `url`, an `https://` address, and `issuer`. Every other member is a Host's, or unknown,
+/// and is ignored: the Platform Plane's identifier, the org and partition, the Authority Plane's
+/// identifier, the Audit and Inventory Planes, the infrastructure's sources and the digest.
 #[tokio::test]
-async fn a_resource_outside_the_platforms_partition_is_refused() {
-    let lab = Lab::start("partition", ClientAuth::Required).await;
-    let client = Client::with_options(
-        &lab.http,
-        ClientOptions::default()
-            .with_ca_file(lab.files.join("ca.pem"))
-            .with_platform_endpoint(&lab.authority_url)
-            .with_resource(
-                "permguard://acme.com/0198f2aa-0000-7000-8000-000000000010/eu-west-1/data-plane/dp",
-            )
-            .with_credential(lab.certificate(&rcgen::PKCS_ECDSA_P256_SHA256, false)),
-    )
-    .unwrap();
-    assert!(matches!(
-        client.evaluate(&ask()).await.unwrap_err(),
-        Error::InvalidOption(_)
-    ));
-    assert!(lab.issued().is_empty());
+async fn the_platform_planes_document_is_checked_as_the_specification_asks_a_client() {
+    let lab = Lab::start("platform", ClientAuth::Required).await;
+    let read = [
+        json!({ "version": 1, "authority": { "url": "{url}", "issuer": ISSUER } }),
+        json!({
+            "version": 1,
+            "platform": "permguard://acme.com/global/eu-west-1/audit-plane",
+            "org": "acme.org",
+            "partition": "not-a-partition",
+            "infrastructure": { "sources": [] },
+            "authority": { "identifier": "not an identifier", "url": "{url}/", "issuer": ISSUER },
+            "audit": { "identifier": 7, "url": "http://audit", "history": "none" },
+            "digest": "sha256:not-the-digest",
+            "later": { "added": "by a later minor version" }
+        }),
+    ];
+    for document in read {
+        lab.authority.lock().unwrap().document = Some(document.clone());
+        let client = lab.client(
+            &lab.http,
+            lab.certificate(&rcgen::PKCS_ECDSA_P256_SHA256, false),
+        );
+        assert!(
+            client.evaluate(&ask()).await.unwrap().decision,
+            "{document}"
+        );
+    }
+    let issued = lab.issued().len();
+    let refused = [
+        (
+            json!({ "authority": { "url": "{url}", "issuer": ISSUER } }),
+            "missing field `version`",
+        ),
+        (
+            json!({ "version": 2, "authority": { "url": "{url}", "issuer": ISSUER } }),
+            "document version 2 is not 1",
+        ),
+        (json!({ "version": 1 }), "missing field `authority`"),
+        (
+            json!({ "version": 1, "authority": { "url": "http://ap.acme.com", "issuer": ISSUER } }),
+            "is not an https:// address",
+        ),
+        (
+            json!({ "version": 1, "authority": { "url": "not a url", "issuer": ISSUER } }),
+            "is not an https:// address",
+        ),
+        (
+            json!({ "version": 1, "authority": { "url": "{url}" } }),
+            "missing field `issuer`",
+        ),
+        (
+            json!({ "version": 1, "authority": { "url": "{url}", "issuer": "" } }),
+            "the Authority Plane has no issuer",
+        ),
+    ];
+    for (document, says) in refused {
+        lab.authority.lock().unwrap().document = Some(document.clone());
+        let client = lab.client(
+            &lab.http,
+            lab.certificate(&rcgen::PKCS_ECDSA_P256_SHA256, false),
+        );
+        let refusal = refusal(client.evaluate(&ask()).await.unwrap_err());
+        assert_eq!(
+            (refusal.error_class.as_str(), refusal.code.as_str()),
+            (Refusal::UNAVAILABLE, Refusal::MALFORMED_RESPONSE),
+            "{document}: {}",
+            refusal.message
+        );
+        assert!(
+            refusal.message.contains(says),
+            "{document}: {}",
+            refusal.message
+        );
+    }
+    assert_eq!(
+        lab.issued().len(),
+        issued,
+        "no token asked without a document"
+    );
 }
 
 /// `resource` is a Data Plane's identifier, given by the caller: a reference, another kind or
