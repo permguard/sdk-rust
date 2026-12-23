@@ -4,7 +4,7 @@
 #
 # Runs, in the foreground, the Permguard all-in-one built from the source PERMGUARD_CONTRACT pins,
 # with its development configuration `config.local-<mode>.yml`: `mtls`, every Plane's listener
-# asking for an attestation, or `tls`. Its ports are the configuration's, moved by
+# asking for a credential, or `tls`. Its ports are the configuration's, moved by
 # E2E_PORT_OFFSET when another server holds them; its volume is <directory>/volume.
 # Usage: scripts/e2e-server.sh <mtls|tls> <directory>, with E2E_SOURCE the checkout and
 # E2E_BIN the directory holding the `permguard-all-in-one` built from it.
@@ -25,7 +25,7 @@ offset="${E2E_PORT_OFFSET:-0}"
 OFFSET="$offset" WORK="$work" perl -pe \
   's/(127\.0\.0\.1|localhost):(5443|5444|5445|6443|7443|8443|9443|10443|11443)\b/$1.":".($2+$ENV{OFFSET})/ge; s{^working_dir: .*}{working_dir: $ENV{WORK}/volume}' \
   "$E2E_SOURCE/crates/permguard-all-in-one/config.local-${mode}.yml" > "$work/config.yml"
-# The Data Plane's listener serves its attestation, `tls/data-plane.pem`, whose URI SAN is the Data
+# The Data Plane's listener serves its credential, `tls/data-plane.pem`, whose URI SAN is the Data
 # Plane's identifier, so a client that expects it reaches it; its `public_url` is the address the
 # client calls, which a DPoP proof names.
 perl -0pi -e 's{^(dataPlane:\n.*?)(?=^  mirrors:)}{

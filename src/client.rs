@@ -13,7 +13,7 @@ use tonic::metadata::{Ascii, MetadataKey, MetadataValue};
 use tonic::transport::{Channel, Endpoint};
 
 use crate::auth::Auth;
-use crate::credentials::{Attested, Credentials};
+use crate::credential::{Certificate, Credential};
 use crate::error::{Error, Refusal};
 use crate::mapper::{configuration_from_proto, request_to_proto, response_from_proto};
 use crate::model::{Configuration, EvaluateRequest, EvaluateResponse};
@@ -45,7 +45,7 @@ pub struct ClientOptions {
     /// The identifier of the Data Plane the endpoint reaches: the destination of every token.
     pub resource: Option<String>,
     /// The credential the client proves who it is with.
-    pub credentials: Option<Credentials>,
+    pub credential: Option<Arc<dyn Credential>>,
     /// The Platform Plane's address; `PERMGUARD_PLATFORM_ENDPOINT` when unset.
     pub platform_endpoint: Option<String>,
     /// Refuses a Data Plane whose certificate's URI SAN is not the `resource`.
@@ -59,7 +59,7 @@ impl Default for ClientOptions {
             headers: BTreeMap::new(),
             ca_file: None,
             resource: None,
-            credentials: None,
+            credential: None,
             platform_endpoint: None,
             expect_identifier: false,
         }
@@ -100,10 +100,11 @@ impl ClientOptions {
         self
     }
 
-    /// Signs in with `credentials`, whose tokens are asked for the [`Self::with_resource`].
+    /// Proves who the client is with `credential`, whose tokens are asked for the
+    /// [`Self::with_resource`].
     #[must_use]
-    pub fn with_credentials(mut self, credentials: Credentials) -> Self {
-        self.credentials = Some(credentials);
+    pub fn with_credential(mut self, credential: Arc<dyn Credential>) -> Self {
+        self.credential = Some(credential);
         self
     }
 
@@ -139,10 +140,10 @@ struct Target {
     path: String,
 }
 
-/// One connection's worth of state: the transport showing one attestation, the listener profile
+/// One connection's worth of state: the transport showing one certificate, the listener profile
 /// its handshake told, and the nonce the Plane last gave.
 struct Session {
-    attested: Option<Arc<Attested>>,
+    certificate: Option<Arc<Certificate>>,
     /// The identifier its server's certificate must name, when the client expects one.
     expected: Option<Expected>,
     listener: Listener,
@@ -236,7 +237,7 @@ impl Client {
             .find(|name| CREDENTIAL_HEADERS.contains(&name.to_ascii_lowercase().as_str()))
         {
             return Err(Error::InvalidOption(format!(
-                "{name} is a credential's header: give the credential with with_credentials"
+                "{name} is a credential's header: give the credential with with_credential"
             )));
         }
         let ca = match &options.ca_file {
@@ -260,8 +261,8 @@ impl Client {
             }
             (_, false) => None,
         };
-        let auth = match (options.credentials, options.resource) {
-            (Some(credentials), Some(resource)) => {
+        let auth = match (options.credential, options.resource) {
+            (Some(credential), Some(resource)) => {
                 if !target.secure {
                     return Err(Error::InvalidOption(
                         "a credential is sent only over TLS: an https:// or grpcs:// endpoint"
@@ -269,7 +270,7 @@ impl Client {
                     ));
                 }
                 Some(Auth::new(
-                    credentials,
+                    credential,
                     &resource,
                     options.platform_endpoint,
                     roots.clone(),
@@ -377,19 +378,19 @@ impl Client {
         }
     }
 
-    /// The session of the next call: the one held while the attestation is the one it shows,
-    /// else a new connection showing the attestation as read now, with its listener's profile, so
-    /// a certificate, its token and the connection that shows them rotate together.
+    /// The session of the next call: the one held while the credential's certificate is the one
+    /// it shows, else a new connection showing the certificate as read now, with its listener's
+    /// profile, so a certificate, its token and the connection that shows them rotate together.
     async fn session(&self) -> Result<Arc<Session>, Error> {
         let inner = &self.inner;
-        let attested = match &inner.auth {
-            Some(auth) => auth.attested().await?,
+        let certificate = match &inner.auth {
+            Some(auth) => auth.certificate().await?,
             None => None,
         };
         let mut held = inner.session.lock().await;
         if let Some(session) = held.as_ref() {
-            let same = match (&session.attested, &attested) {
-                (Some(shown), Some(read)) => Arc::ptr_eq(shown, read),
+            let same = match (&session.certificate, &certificate) {
+                (Some(shown), Some(read)) => Arc::ptr_eq(shown, read) || shown.same(read),
                 (None, None) => true,
                 _ => false,
             };
@@ -400,7 +401,11 @@ impl Client {
         let target = &inner.target;
         let expected = inner.expect_identifier.clone().map(Expected::new);
         let tls = if target.secure {
-            Some(inner.roots.plane(attested.as_deref(), expected.as_ref())?)
+            Some(
+                inner
+                    .roots
+                    .plane(certificate.as_deref(), expected.as_ref())?,
+            )
         } else {
             None
         };
@@ -457,7 +462,7 @@ impl Client {
             }
         };
         let session = Arc::new(Session {
-            attested,
+            certificate,
             expected,
             listener,
             transport,
@@ -495,7 +500,7 @@ impl Client {
                 let headers = auth
                     .headers(
                         session.listener,
-                        session.attested.as_ref(),
+                        session.certificate.as_ref(),
                         method.as_str(),
                         &url,
                         session.nonce().as_deref(),
@@ -565,7 +570,7 @@ impl Client {
                 let headers = auth
                     .headers(
                         session.listener,
-                        session.attested.as_ref(),
+                        session.certificate.as_ref(),
                         "POST",
                         &url,
                         session.nonce().as_deref(),

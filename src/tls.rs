@@ -5,8 +5,9 @@
 //! handshake says of it. A listener that asks for a client certificate runs mTLS and takes the
 //! token bound to the certificate; one that asks for none runs TLS and takes the token bound to
 //! the key, with a DPoP proof. The client learns which from a handshake of its own, showing its
-//! attestation, made once per connection it opens toward the Plane. Asked to, it also refuses a
-//! Data Plane whose certificate's URI SAN is not the identifier the caller named (`resource`).
+//! credential's certificate, made once per connection it opens toward the Plane. Asked to, it also
+//! refuses a Data Plane whose certificate's URI SAN is not the identifier the caller named
+//! (`resource`).
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -21,7 +22,7 @@ use rustls::sign::CertifiedKey;
 use rustls::{DigitallySignedStruct, RootCertStore};
 use x509_parser::prelude::{FromDer as _, GeneralName, X509Certificate};
 
-use crate::credentials::Attested;
+use crate::credential::Certificate;
 use crate::error::{Error, Refusal};
 
 /// How a listener authenticates its callers, as its handshake showed.
@@ -76,9 +77,9 @@ impl Roots {
 
     /// Refuses, in the CA file `file` whose text is `pem`, a certificate that does not read and an
     /// authority whose name constraints state a URI subtree, permitted or excluded
-    /// (`req1-iam-community.md` Attestation, 1. Create the CA, as the server's own check): rustls
+    /// (`req1-iam-community.md` Credentials, 1. Create the CA, as the server's own check): rustls
     /// refuses every certificate with a URI SAN under a URI subtree (`NameConstraintViolation`),
-    /// so no Plane serving its attestation could be reached. Never stripped, never skipped.
+    /// so no Plane serving its credential could be reached. Never stripped, never skipped.
     pub(crate) fn check_no_uri_subtree(file: &std::path::Path, pem: &[u8]) -> Result<(), Error> {
         for certificate in CertificateDer::pem_slice_iter(pem) {
             let Ok(certificate) = certificate else {
@@ -111,7 +112,7 @@ impl Roots {
                 return Err(Error::InvalidOption(format!(
                     "the CA file {}: `{}` constrains URI names, which TLS clients cannot verify: \
                      every certificate with a URI SAN under it is refused, so no Plane serving its \
-                     attestation could be reached; limit the CA with a DNS subtree, \
+                     credential could be reached; limit the CA with a DNS subtree, \
                      `nameConstraints=critical,permitted;DNS:<domain>`",
                     file.display(),
                     read.subject()
@@ -132,10 +133,10 @@ impl Roots {
         Ok(store)
     }
 
-    /// An HTTP client trusting these authorities only, showing `attested` when a server asks.
+    /// An HTTP client trusting these authorities only, showing `certificate` when a server asks.
     pub(crate) fn http_client(
         &self,
-        attested: Option<&Attested>,
+        certificate: Option<&Certificate>,
         timeout: Duration,
     ) -> Result<reqwest::Client, Error> {
         let mut builder = reqwest::Client::builder()
@@ -150,26 +151,24 @@ impl Roots {
                 builder = builder.add_root_certificate(certificate);
             }
         }
-        if let Some(attested) = attested {
-            let mut pem = attested.chain_pem.clone();
-            pem.extend_from_slice(&attested.key_pem);
-            let identity = reqwest::Identity::from_pem(&zeroize::Zeroizing::new(pem))?;
+        if let Some(certificate) = certificate {
+            let identity = reqwest::Identity::from_pem(&certificate.identity_pem())?;
             builder = builder.identity(identity);
         }
         Ok(builder.build()?)
     }
 
-    /// The TLS of a connection to the Data Plane: these authorities only, `attested` shown when
+    /// The TLS of a connection to the Data Plane: these authorities only, `certificate` shown when
     /// the server asks, and, with `expected`, a server whose certificate does not name that
     /// identifier refused in the handshake, before anything is sent.
     pub(crate) fn plane(
         &self,
-        attested: Option<&Attested>,
+        certificate: Option<&Certificate>,
         expected: Option<&Expected>,
     ) -> Result<(Arc<rustls::ClientConfig>, Arc<Showing>), Error> {
         let showing = Arc::new(Showing {
-            certified: attested
-                .map(Attested::certified)
+            certified: certificate
+                .map(Certificate::certified)
                 .transpose()
                 .map_err(Error::Credential)?,
             asked: AtomicBool::new(false),
@@ -258,7 +257,7 @@ impl ServerCertVerifier for Expecting {
         )?;
         let named = X509Certificate::from_der(end_entity.as_ref())
             .map(|(_, certificate)| {
-                crate::credentials::uri_sans(&certificate)
+                crate::credential::uri_sans(&certificate)
                     .into_iter()
                     .map(str::to_owned)
                     .collect::<Vec<_>>()

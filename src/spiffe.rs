@@ -4,15 +4,16 @@
 //! The SPIFFE Workload API, read for an X.509-SVID: the local socket a workload reads its SVIDs
 //! from, `unix://` and an absolute path, or `tcp://` and an IP address with its port.
 //!
-//! | Step   | Here                                                                                   |
-//! | ------ | -------------------------------------------------------------------------------------- |
-//! | ask    | `SpiffeWorkloadAPI/FetchX509SVID`, with the `workload.spiffe.io: true` metadata        |
-//! | answer | the first message of the stream: every SVID the workload is entitled to               |
-//! | choose | the one whose SPIFFE ID `id` names; without `id`, the only one                         |
-//! | read   | the SVID's certificates, DER one after the other, and its key, PKCS#8 DER              |
-//! | again  | once half its validity has passed, as SPIRE rotates it: a new SVID is a new attestation |
+//! | Step   | Here                                                                                    |
+//! | ------ | --------------------------------------------------------------------------------------- |
+//! | ask    | `SpiffeWorkloadAPI/FetchX509SVID`, with the `workload.spiffe.io: true` metadata         |
+//! | answer | the first message of the stream: every SVID the workload is entitled to                 |
+//! | choose | the one whose SPIFFE ID `id` names; without `id`, the only one                          |
+//! | read   | the SVID's certificates, DER one after the other, and its key, PKCS#8 DER               |
+//! | again  | once half its validity has passed, as SPIRE rotates it: a new SVID is a new certificate |
 //!
-//! Only the X.509-SVID is read: a JWT-SVID is a bearer, refused for workloads.
+//! Only the X.509-SVID is read: a `spiffe` Identity Source reads X.509-SVIDs, and a JWT is
+//! admitted only from an `oidc` source.
 
 use std::time::Duration;
 

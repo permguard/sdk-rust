@@ -4,9 +4,11 @@
 #
 # Waits for the all-in-one scripts/e2e-server.sh runs in <directory>, then publishes the ledger
 # `e2e/policies`, which permits `User:alice` to `read` and nothing else: the development
-# administrator gives itself `zone-manager` on the Control Plane and creates the zone, the
-# development developer creates the ledger and applies the policy, each with its certificate.
-# Waits until the Data Plane serves it, then prints the variables tests/e2e.rs reads.
+# administrator, `authority-admin` at the Authority Plane, attaches `zone-manager` on the Control
+# Plane to its own identity and creates the zone, and the development developer creates the ledger
+# and applies the policy, each proved by its certificate, which the development Identity Source
+# `local` vouches for. Waits until the Data Plane serves it, then prints the variables
+# tests/e2e.rs reads.
 # Usage: scripts/e2e-ledger.sh <directory>, with E2E_BIN holding the `permguard` CLI.
 set -euo pipefail
 
@@ -24,7 +26,7 @@ offset="$(cat "$work/offset")"
 tls="$work/volume/tls"
 platform="https://localhost:$((11443 + offset))"
 # The Control and Data Planes are reached at `https://localhost:<port>`, their `public_url`, the
-# name their attestations hold beside their identifiers, which the CLI proves.
+# name their credentials hold beside their identifiers, which the CLI proves.
 control="https://localhost:$((6443 + offset))"
 data="https://localhost:$((7443 + offset))"
 authority="https://localhost:$((8443 + offset))"
@@ -51,12 +53,12 @@ as() {
   shift
   "$E2E_BIN/permguard" --platform "$identifiers/platform-plane" --platform-endpoint "$platform" \
     --platform-anchor "$tls/ca.pem" --tls-ca-file "$tls/ca.pem" \
-    --tls-cert-file "$tls/$who.pem" --tls-key-file "$tls/$who.key" "$@" < /dev/null
+    --credential-cert "$tls/$who.pem" --credential-key "$tls/$who.key" "$@" < /dev/null
 }
 on_control=(--control-plane "$identifiers/control-plane/local" --control-endpoint "$control")
 
-as administrator authority rights set "$identifiers/authority-plane/tenants/administration/identity/administrator" \
-  --resource "$identifiers/control-plane/local" --scope 'zone-manager@plane/control/*' > /dev/null
+as administrator authority identities permissions attach administrator --tenant administration \
+  --resource "$identifiers/control-plane/local" --permission 'zone-manager@plane/control/*' > /dev/null
 as administrator "${on_control[@]}" zones create e2e > /dev/null
 as developer "${on_control[@]}" ledgers create policies --zone e2e > /dev/null
 

@@ -1,16 +1,18 @@
 // Copyright (c) 2022 Nitro Agility S.r.l.
 // SPDX-License-Identifier: Apache-2.0
 
-//! Client for the native, stateless Permguard PDP v1 HTTP and gRPC interfaces: with a credential
-//! from files, an access key's key file, a certificate and its key, or the SPIFFE Workload API,
-//! the client asks its own tokens for the Data Plane it names and renews them before they expire.
-//! It also reads and writes Permguard's identifiers, references, resources and selectors in their
+//! Client for the native, stateless Permguard PDP v1 HTTP and gRPC interfaces: with a
+//! [`credential`], a certificate and its key, an SVID of the SPIFFE Workload API, a JWT of an
+//! `oidc` Identity Source, a token given with its key, or one of the application's own, the client
+//! asks its own tokens for the Data Plane it names and renews them before they expire. It also
+//! reads and writes Permguard's identifiers, references, resources and selectors in their
 //! canonical, native form.
 
 mod auth;
 mod client;
-mod credentials;
+pub mod credential;
 mod dpop;
+mod endpoint;
 mod error;
 mod identifier;
 mod mapper;
@@ -25,11 +27,8 @@ mod proto {
     include!("generated/permguard.data.v1.rs");
 }
 
-pub use auth::PLATFORM_ENDPOINT;
 pub use client::{Client, ClientOptions};
-pub use credentials::{
-    Credentials, SECRET_KEY_FILE, SPIFFE_ENDPOINT_SOCKET, TLS_CERT_FILE, TLS_KEY_FILE,
-};
+pub use endpoint::PLATFORM_ENDPOINT;
 pub use error::{Error, Refusal};
 pub use identifier::{
     Identifier, Kind, MAX_BYTES, Naming, Partition, Prefix, Principal, Reference, Tenant,

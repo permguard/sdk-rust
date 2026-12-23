@@ -16,8 +16,8 @@ use tonic::{Request, Response, Status};
 
 use crate::proto;
 use crate::{
-    Action, Client, ClientOptions, Credentials, Entity, Error, EvaluateRequest, Evaluation,
-    EvaluationOptions, EvaluationsSemantic,
+    Action, Client, ClientOptions, Entity, Error, EvaluateRequest, Evaluation, EvaluationOptions,
+    EvaluationsSemantic, credential,
 };
 
 #[derive(Clone, Default)]
@@ -371,7 +371,7 @@ async fn an_ipv6_literal_endpoint_reaches_its_listener() {
     grpc.abort();
 }
 
-/// A PDP that answers with the bearer token it was sent.
+/// A PDP that answers with the token it was sent.
 #[derive(Debug, Default)]
 struct TokenPdp(Arc<Mutex<Option<String>>>);
 
@@ -405,9 +405,9 @@ impl proto::policy_decision_point_server::PolicyDecisionPoint for TokenPdp {
 }
 
 /// BUG-0275: `grpcs://` is TLS: a PDP whose certificate chains to the CA the options name is
-/// reached, and a given token travels to it as a bearer; without a CA the system's authorities
-/// are used, so a private CA is refused at the handshake rather than never attempted. A credential is never
-/// a static header, and never crosses a plaintext endpoint.
+/// reached, and a token given with its key travels to it under the `DPoP` scheme; without a CA the
+/// system's authorities are used, so a private CA is refused at the handshake rather than never
+/// attempted. A credential is never a static header, and never crosses a plaintext endpoint.
 #[tokio::test]
 async fn grpcs_completes_a_tls_handshake_and_carries_the_given_token() {
     use tonic::transport::{Identity, ServerTlsConfig};
@@ -431,7 +431,12 @@ async fn grpcs_completes_a_tls_handshake_and_carries_the_given_token() {
     });
 
     let endpoint = format!("grpcs://localhost:{}", address.port());
-    let given = crate::auth_tests::access_token(&json!({ "aud": crate::auth_tests::DATA_PLANE }));
+    let key = || credential::ProofKey::from_pem(signing_key.serialize_pem().as_bytes()).unwrap();
+    let given = crate::auth_tests::access_token(&json!({
+        "aud": crate::auth_tests::DATA_PLANE,
+        "exp": crate::auth::now() + 600,
+        "cnf": { "jkt": key().jkt() },
+    }));
     let ca_file = crate::auth_tests::directory("grpcs").join("ca.pem");
     std::fs::write(&ca_file, cert.pem()).unwrap();
     let client = Client::with_options(
@@ -439,14 +444,11 @@ async fn grpcs_completes_a_tls_handshake_and_carries_the_given_token() {
         ClientOptions::default()
             .with_ca_file(&ca_file)
             .with_resource(crate::auth_tests::DATA_PLANE)
-            .with_credentials(Credentials::from_token(given.clone())),
+            .with_credential(credential::from_token(given.clone(), key()).unwrap()),
     )
     .unwrap();
     assert!(client.evaluate(&sample_request()).await.unwrap().decision);
-    assert_eq!(
-        token.lock().unwrap().clone(),
-        Some(format!("Bearer {given}"))
-    );
+    assert_eq!(token.lock().unwrap().clone(), Some(format!("DPoP {given}")));
 
     // The system's authorities do not hold the private CA: refused at the handshake.
     let refused = Client::new(&endpoint)
@@ -473,7 +475,7 @@ async fn grpcs_completes_a_tls_handshake_and_carries_the_given_token() {
             format!("grpc://localhost:{}", address.port()),
             ClientOptions::default()
                 .with_resource(crate::auth_tests::DATA_PLANE)
-                .with_credentials(Credentials::from_token(given)),
+                .with_credential(credential::from_token(given, key()).unwrap()),
         ),
         Err(Error::InvalidOption(_))
     ));

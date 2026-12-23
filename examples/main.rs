@@ -2,10 +2,10 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! `cargo run --example main -- <endpoint> [<data plane identifier>]`: with an identifier, the
-//! client signs in with the credential the environment names and asks its own tokens for that
+//! client proves itself with the credential the environment names and asks its own tokens for that
 //! Data Plane; without one, it asks a development Data Plane that answers anyone.
 
-use permguard::{Action, Client, ClientOptions, Credentials, Entity, EvaluateRequest};
+use permguard::{Action, Client, ClientOptions, Entity, EvaluateRequest, credential};
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -15,13 +15,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .or_else(|| std::env::var("PERMGUARD_PDP_URL").ok())
         .unwrap_or_else(|| "grpc://localhost:7443".to_owned());
     let client = match args.next() {
-        // PERMGUARD_PLATFORM_ENDPOINT, and one of PERMGUARD_SECRET_KEY_FILE,
-        // PERMGUARD_TLS_CERT_FILE with PERMGUARD_TLS_KEY_FILE, or SPIFFE_ENDPOINT_SOCKET.
+        // PERMGUARD_PLATFORM_ENDPOINT, and one credential: PERMGUARD_CREDENTIAL_CERT with
+        // PERMGUARD_CREDENTIAL_KEY, PERMGUARD_CREDENTIAL_SPIFFE_SOCKET, or
+        // PERMGUARD_CREDENTIAL_JWT_FILE.
         Some(resource) => Client::with_options(
             endpoint,
             ClientOptions::default()
                 .with_resource(resource)
-                .with_credentials(Credentials::from_env()?),
+                .with_credential(credential::from_env()?),
         )?,
         None => Client::new(endpoint)?,
     };
