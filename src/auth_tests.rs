@@ -1444,24 +1444,31 @@ async fn a_token_not_asked_for_is_refused_and_an_expired_certificate_asks_none()
     assert_eq!(lab.issued().len(), issued);
 }
 
-/// D-G6-5 (SDKs, Platform Plane, Version): a client checks of the Platform Plane's document what
-/// the specification asks a client, the same in every SDK: its `version`, 1, and the Authority
-/// Plane's `url`, an `https://` address, and `issuer`. Every other member is a Host's, or unknown,
-/// and is ignored: the Platform Plane's identifier, the org and partition, the Authority Plane's
-/// identifier, the Audit and Inventory Planes, the infrastructure's sources and the digest.
+/// SDKs, Platform Plane, Version: a client checks of the Platform Plane's document what the
+/// specification asks a client, the same in every SDK: its `version`, 1, its `org` and
+/// `partition`, and the Authority Plane's `identifier`, of that org and partition, `url`, an
+/// `https://` address, and `issuer`. Every other member is a Host's, or unknown, and is ignored:
+/// the Platform Plane's identifier, the Audit and Inventory Planes, the infrastructure's sources
+/// and the digest.
 #[tokio::test]
 async fn the_platform_planes_document_is_checked_as_the_specification_asks_a_client() {
     let lab = Lab::start("platform", ClientAuth::Required).await;
+    let checked = |org: Value, partition: Value, authority: Value| json!({ "version": 1, "org": org, "partition": partition, "authority": authority });
     let read = [
-        json!({ "version": 1, "authority": { "url": "{url}", "issuer": ISSUER } }),
+        checked(
+            json!("acme.com"),
+            json!("global"),
+            json!({ "identifier": AUTHORITY, "url": "{url}", "issuer": ISSUER }),
+        ),
         json!({
             "version": 1,
-            "platform": "permguard://acme.com/global/eu-west-1/audit-plane",
-            "org": "acme.org",
-            "partition": "not-a-partition",
-            "infrastructure": { "sources": [] },
-            "authority": { "identifier": "not an identifier", "url": "{url}/", "issuer": ISSUER },
+            "platform": "permguard://other.org/0198f2aa-0000-7000-8000-000000000010/eu-west-1/audit-plane",
+            "org": "acme.com",
+            "partition": "global",
+            "infrastructure": { "sources": "none" },
+            "authority": { "identifier": AUTHORITY, "url": "{url}/", "issuer": ISSUER, "history": 7 },
             "audit": { "identifier": 7, "url": "http://audit", "history": "none" },
+            "inventory": { "identifier": "not an identifier", "peer": "http://inventory" },
             "digest": "sha256:not-the-digest",
             "later": { "added": "by a later minor version" }
         }),
@@ -1478,30 +1485,122 @@ async fn the_platform_planes_document_is_checked_as_the_specification_asks_a_cli
         );
     }
     let issued = lab.issued().len();
+    let plane = json!({ "identifier": AUTHORITY, "url": "{url}", "issuer": ISSUER });
+    let named =
+        |identifier: &str| json!({ "identifier": identifier, "url": "{url}", "issuer": ISSUER });
     let refused = [
         (
-            json!({ "authority": { "url": "{url}", "issuer": ISSUER } }),
+            json!({ "org": "acme.com", "partition": "global", "authority": plane }),
             "missing field `version`",
         ),
         (
-            json!({ "version": 2, "authority": { "url": "{url}", "issuer": ISSUER } }),
+            json!({ "version": 2, "org": "acme.com", "partition": "global", "authority": plane }),
             "document version 2 is not 1",
         ),
-        (json!({ "version": 1 }), "missing field `authority`"),
         (
-            json!({ "version": 1, "authority": { "url": "http://ap.acme.com", "issuer": ISSUER } }),
+            json!({ "version": 1, "partition": "global", "authority": plane }),
+            "missing field `org`",
+        ),
+        (
+            json!({ "version": 1, "org": "acme.com", "authority": plane }),
+            "missing field `partition`",
+        ),
+        (
+            checked(json!(""), json!("global"), plane.clone()),
+            "the document names no org or partition",
+        ),
+        (
+            checked(json!("acme.com"), json!(7), plane.clone()),
+            "invalid type",
+        ),
+        (
+            json!({ "version": 1, "org": "acme.com", "partition": "global" }),
+            "missing field `authority`",
+        ),
+        (
+            checked(
+                json!("acme.com"),
+                json!("global"),
+                json!({ "url": "{url}", "issuer": ISSUER }),
+            ),
+            "missing field `identifier`",
+        ),
+        (
+            checked(
+                json!("acme.com"),
+                json!("global"),
+                named("not an identifier"),
+            ),
+            "not an identifier",
+        ),
+        (
+            checked(
+                json!("acme.com"),
+                json!("global"),
+                named("permguard://acme.com/global/eu-west-1/audit-plane"),
+            ),
+            "is not the Authority Plane of acme.com/global",
+        ),
+        (
+            checked(
+                json!("acme.com"),
+                json!("global"),
+                named(
+                    "permguard://acme.com/0198f2aa-0000-7000-8000-000000000010/eu-west-1/authority-plane",
+                ),
+            ),
+            "is not the Authority Plane of acme.com/global",
+        ),
+        (
+            checked(
+                json!("acme.com"),
+                json!("global"),
+                named("permguard://other.org/global/eu-west-1/authority-plane"),
+            ),
+            "is not the Authority Plane of acme.com/global",
+        ),
+        (
+            checked(json!("other.org"), json!("global"), plane.clone()),
+            "is not the Authority Plane of other.org/global",
+        ),
+        (
+            checked(
+                json!("acme.com"),
+                json!("0198f2aa-0000-7000-8000-000000000010"),
+                plane.clone(),
+            ),
+            "is not the Authority Plane of acme.com/0198f2aa-0000-7000-8000-000000000010",
+        ),
+        (
+            checked(
+                json!("acme.com"),
+                json!("global"),
+                json!({ "identifier": AUTHORITY, "url": "http://ap.acme.com", "issuer": ISSUER }),
+            ),
             "is not an https:// address",
         ),
         (
-            json!({ "version": 1, "authority": { "url": "not a url", "issuer": ISSUER } }),
+            checked(
+                json!("acme.com"),
+                json!("global"),
+                json!({ "identifier": AUTHORITY, "url": "not a url", "issuer": ISSUER }),
+            ),
             "is not an https:// address",
         ),
         (
-            json!({ "version": 1, "authority": { "url": "{url}" } }),
+            checked(
+                json!("acme.com"),
+                json!("global"),
+                json!({ "identifier": AUTHORITY, "url": "{url}" }),
+            ),
             "missing field `issuer`",
         ),
         (
-            json!({ "version": 1, "authority": { "url": "{url}", "issuer": "" } }),
+            checked(
+                json!("acme.com"),
+                json!("global"),
+                json!({ "identifier": AUTHORITY, "url": "{url}", "issuer": "" }),
+            ),
             "the Authority Plane has no issuer",
         ),
     ];
@@ -1529,6 +1628,149 @@ async fn the_platform_planes_document_is_checked_as_the_specification_asks_a_cli
         issued,
         "no token asked without a document"
     );
+}
+
+/// Platform Plane, Refresh; SDKs: the client holds the Authority Plane it read first. A document
+/// read again that names another Authority Plane is another installation, never followed: the one
+/// held stays and nothing, no connection, assertion or token, goes toward the other, of the same
+/// org and partition or of another; a new address of the one held applies at once.
+#[tokio::test]
+async fn a_refresh_naming_another_authority_plane_sends_nothing_toward_it() {
+    let lab = Lab::start("another-installation", ClientAuth::None).await;
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let other = format!(
+        "https://localhost:{}",
+        listener.local_addr().unwrap().port()
+    );
+    let reached = Arc::new(AtomicUsize::new(0));
+    let counted = Arc::clone(&reached);
+    let served = tokio::spawn(async move {
+        while let Ok((tcp, _)) = listener.accept().await {
+            counted.fetch_add(1, Ordering::SeqCst);
+            drop(tcp);
+        }
+    });
+    let roots = crate::tls::Roots::of(vec![lab.ca.pem.clone().into_bytes()]).unwrap();
+    let authority = Arc::new(
+        crate::endpoint::Authority::new(
+            Some(lab.authority_url.clone()),
+            roots,
+            std::time::Duration::from_secs(10),
+        )
+        .unwrap(),
+    );
+    let endpoint = crate::endpoint::TokenEndpoint::new(
+        Arc::clone(&authority),
+        crate::identifier::Identifier::parse(DATA_PLANE).unwrap(),
+        crate::credential::Binding::Dpop,
+        None,
+        Some(Arc::new(ProofKey::generate().unwrap())),
+    );
+    endpoint
+        .exchange_assertion(&issuer_jwt(BILLING, "first"))
+        .await
+        .unwrap();
+    assert_eq!(lab.issued().len(), 1);
+    let others = [
+        "permguard://acme.com/global/us-east-1/authority-plane",
+        "permguard://other.org/global/eu-west-1/authority-plane",
+    ];
+    for (index, identifier) in others.into_iter().enumerate() {
+        let (org, partition) = if identifier.contains("other.org") {
+            ("other.org", "global")
+        } else {
+            ("acme.com", "global")
+        };
+        lab.authority.lock().unwrap().document = Some(json!({
+            "version": 1,
+            "org": org,
+            "partition": partition,
+            "authority": { "identifier": identifier, "url": other, "issuer": "https://other.example" }
+        }));
+        authority.refresh_due().await;
+        let token = endpoint
+            .exchange_assertion(&issuer_jwt(BILLING, &format!("again-{index}")))
+            .await
+            .unwrap();
+        assert_eq!(lab.issued().len(), index + 2, "{identifier}");
+        assert!(!token.value().is_empty());
+        assert_eq!(
+            reached.load(Ordering::SeqCst),
+            0,
+            "{identifier}: nothing goes toward another installation"
+        );
+    }
+    lab.authority.lock().unwrap().document = Some(json!({
+        "version": 1,
+        "org": "acme.com",
+        "partition": "global",
+        "authority": { "identifier": AUTHORITY, "url": other, "issuer": ISSUER }
+    }));
+    authority.refresh_due().await;
+    assert!(
+        endpoint
+            .exchange_assertion(&issuer_jwt(BILLING, "moved"))
+            .await
+            .is_err()
+    );
+    assert!(
+        reached.load(Ordering::SeqCst) > 0,
+        "a new address of the Authority Plane held applies at once"
+    );
+    served.abort();
+}
+
+/// Architecture, SDKs: Planes work together only inside one partition. A Data Plane of another
+/// partition or org than the Authority Plane's is refused `usage` before any token is asked: no
+/// credential is shown toward another installation, and the Data Plane gets no call.
+#[tokio::test]
+async fn a_resource_outside_the_platforms_partition_is_refused() {
+    let lab = Lab::start("partition", ClientAuth::Required).await;
+    for (resource, org, partition) in [
+        (
+            "permguard://acme.com/0198f2aa-0000-7000-8000-000000000010/eu-west-1/data-plane/dp",
+            "acme.com",
+            "global",
+        ),
+        (
+            "permguard://other.org/global/eu-west-1/data-plane/dp",
+            "acme.com",
+            "global",
+        ),
+    ] {
+        let client = Client::with_options(
+            &lab.http,
+            ClientOptions::default()
+                .with_ca_file(lab.files.join("ca.pem"))
+                .with_platform_endpoint(&lab.authority_url)
+                .with_resource(resource)
+                .with_credential(lab.certificate(&rcgen::PKCS_ECDSA_P256_SHA256, false)),
+        )
+        .unwrap();
+        let refused = refusal(client.evaluate(&ask()).await.unwrap_err());
+        assert_eq!(
+            (
+                refused.error_class.as_str(),
+                refused.code.as_str(),
+                refused.message.as_str()
+            ),
+            (
+                Refusal::VALIDATION,
+                Refusal::USAGE,
+                format!(
+                    "the resource {resource} is not of the Platform Plane's partition, \
+                     {org}/{partition}: its tokens would be asked of another installation"
+                )
+                .as_str()
+            )
+        );
+    }
+    assert!(lab.issued().is_empty(), "no token asked");
+    assert!(
+        lab.authority.lock().unwrap().assertions.is_empty(),
+        "no assertion shown"
+    );
+    assert!(lab.plane.lock().unwrap().served.is_empty(), "no call");
 }
 
 /// `resource` is a Data Plane's identifier, given by the caller: a reference, another kind or

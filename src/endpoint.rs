@@ -11,14 +11,19 @@
 //! | `exchange_assertion`   | `private_key_jwt`: the JWT as a client assertion, no certificate shown | `cnf.jkt`, `DPoP`, always with a proof               |
 //!
 //! The Authority Plane's address and the `iss` of its tokens are read in the Platform Plane's
-//! document at `PERMGUARD_PLATFORM_ENDPOINT`, again every `platform.refresh`, a document read
-//! applying at once; while it cannot be read, the document held serves. The client checks of the
-//! document what the specification asks a client, the same in every Permguard SDK: its `version`,
-//! 1, and the Authority Plane's `url`, an `https://` address, and `issuer`; every other member, the
-//! Platform Plane's identifier, the org and partition, the Audit and Inventory Planes, the
-//! infrastructure's sources and the digest, is a Host's and is ignored. A token is kept only when it is what was asked: an access token
-//! of the scheme asked, bound as asked, for the destination asked, from the issuer the Platform
-//! Plane publishes; none outlives the certificate shown. Nothing here prints a token or a JWT.
+//! document at `PERMGUARD_PLATFORM_ENDPOINT`, again every `platform.refresh`; while it cannot be
+//! read, the document held serves. The client checks of the document what the specification asks
+//! a client, the same in every Permguard SDK: its `version`, 1, its `org` and `partition`, and the
+//! Authority Plane's `identifier`, of that org and partition, `url`, an `https://` address, and
+//! `issuer`; every other member, the Platform Plane's identifier, the Audit and Inventory Planes,
+//! the infrastructure's sources and the digest, is a Host's and is ignored. The client holds the
+//! Authority Plane it read first: a new address or issuer of that one applies at once, and a
+//! document that names another is another installation, never followed: the one held stays and
+//! nothing, no certificate, assertion or token, is sent toward the other. A token is asked only
+//! toward a `resource` of the Authority Plane's org and partition. A token is kept only when it is
+//! what was asked: an access token of the scheme asked, bound as asked, for the destination asked,
+//! from the issuer the Platform Plane publishes; none outlives the certificate shown. Nothing here
+//! prints a token or a JWT.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -32,7 +37,7 @@ use tokio::sync::Mutex;
 use crate::auth::now;
 use crate::credential::{Binding, Certificate, ProofKey, Token, TokenType, compact_jws};
 use crate::error::{Error, Refusal};
-use crate::identifier::Identifier;
+use crate::identifier::{Identifier, Kind};
 use crate::tls::Roots;
 
 /// The Platform Plane's discovery document.
@@ -46,9 +51,13 @@ const JWT_BEARER: &str = "urn:ietf:params:oauth:client-assertion-type:jwt-bearer
 /// The variable naming the Platform Plane's address.
 pub const PLATFORM_ENDPOINT: &str = "PERMGUARD_PLATFORM_ENDPOINT";
 
-/// The Authority Plane the Platform Plane names: where it answers, and the `iss` of its tokens.
+/// The Authority Plane the Platform Plane names: which one it is, of which org and partition,
+/// where it answers, and the `iss` of its tokens.
 #[derive(Clone)]
 struct AuthorityPlane {
+    identifier: Identifier,
+    org: String,
+    partition: String,
     url: String,
     issuer: String,
     read_at: u64,
@@ -58,11 +67,14 @@ struct AuthorityPlane {
 #[derive(Deserialize)]
 struct Platform {
     version: u64,
+    org: String,
+    partition: String,
     authority: PlatformAuthority,
 }
 
 #[derive(Deserialize)]
 struct PlatformAuthority {
+    identifier: String,
     url: String,
     issuer: String,
 }
@@ -109,7 +121,9 @@ impl Authority {
     }
 
     /// The Authority Plane the Platform Plane names: the document held, read again every
-    /// `platform.refresh`; while the Platform Plane cannot be read, the one held serves.
+    /// `platform.refresh`; while the Platform Plane cannot be read, the one held serves. A document
+    /// that names another Authority Plane than the one held is another installation, never
+    /// followed: the one held stays, read again at the next refresh.
     async fn authority(
         &self,
         state: &mut AuthorityState,
@@ -121,10 +135,17 @@ impl Authority {
             }
         }
         match self.read_platform(now).await {
-            Ok(read) => {
-                state.authority = Some(read.clone());
-                Ok(read)
-            }
+            Ok(read) => match &mut state.authority {
+                // Another Authority Plane is another installation: never followed.
+                Some(held) if held.identifier != read.identifier => {
+                    held.read_at = now;
+                    Ok(held.clone())
+                }
+                _ => {
+                    state.authority = Some(read.clone());
+                    Ok(read)
+                }
+            },
             Err(Error::InvalidOption(why)) => Err(Error::InvalidOption(why)),
             Err(_) if state.authority.is_some() => Ok(state
                 .authority
@@ -161,10 +182,28 @@ impl Authority {
                 document.version
             )));
         }
+        if document.org.is_empty() || document.partition.is_empty() {
+            return Err(wrong("the document names no org or partition".to_owned()));
+        }
+        let identifier = Identifier::parse(&document.authority.identifier)
+            .map_err(|refusal| wrong(refusal.message))?;
+        if identifier.kind() != Kind::AuthorityPlane
+            || identifier.name().is_some()
+            || identifier.org() != document.org
+            || identifier.partition().to_string() != document.partition
+        {
+            return Err(wrong(format!(
+                "{identifier} is not the Authority Plane of {}/{}",
+                document.org, document.partition
+            )));
+        }
         if document.authority.issuer.is_empty() {
             return Err(wrong("the Authority Plane has no issuer".to_owned()));
         }
         Ok(AuthorityPlane {
+            identifier,
+            org: document.org,
+            partition: document.partition,
             url: authority_base(&document.authority.url).ok_or_else(|| {
                 wrong(format!(
                     "the Authority Plane's url {:?} is not an https:// address",
@@ -174,6 +213,16 @@ impl Authority {
             issuer: document.authority.issuer,
             read_at: now,
         })
+    }
+}
+
+#[cfg(test)]
+impl Authority {
+    /// The document held made due to be read again, as it is `platform.refresh` after its read.
+    pub(crate) async fn refresh_due(&self) {
+        if let Some(held) = self.state.lock().await.authority.as_mut() {
+            held.read_at = 0;
+        }
     }
 }
 
@@ -268,6 +317,16 @@ impl TokenEndpoint {
         let mut state = authority.state.lock().await;
         let now = now();
         let plane = authority.authority(&mut state, now).await?;
+        // Planes work together only inside one partition: no credential goes toward another's.
+        if self.resource.org() != plane.org
+            || self.resource.partition().to_string() != plane.partition
+        {
+            return Err(Error::Refusal(Refusal::usage(format!(
+                "the resource {} is not of the Platform Plane's partition, {}/{}: its tokens would \
+                 be asked of another installation",
+                self.resource, plane.org, plane.partition
+            ))));
+        }
         let url = token_url(&plane.url);
         form.insert(0, ("grant_type", "client_credentials".to_owned()));
         form.push(("resource", self.resource.to_string()));
