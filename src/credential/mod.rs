@@ -192,19 +192,19 @@ impl std::fmt::Debug for Token {
     }
 }
 
-/// A certificate and its private key, read from their files whenever the client asks for them, the
-/// certificate's intermediates from `chain` when they are in a file of their own: its one URI SAN
-/// is the identifier it proves.
+/// A certificate and its private key, the certificate's intermediates from `chain` when they are
+/// in a file of their own: read now, so a missing or wrong file is refused here, and again whenever
+/// they change. Its one URI SAN is the identifier it proves.
 pub fn from_files(
     certificate: impl Into<PathBuf>,
     key: impl Into<PathBuf>,
     chain: Option<PathBuf>,
-) -> Arc<dyn Credential> {
-    Arc::new(certificate::CertificateFiles::new(
+) -> Result<Arc<dyn Credential>, Error> {
+    Ok(Arc::new(certificate::CertificateFiles::new(
         certificate.into(),
         key.into(),
         chain,
-    ))
+    )?))
 }
 
 /// The X.509-SVID of the SPIFFE Workload API at `socket`, `unix:///…` or `tcp://<ip>:<port>`,
@@ -219,8 +219,7 @@ pub fn from_spiffe(
         .filter(|socket| !socket.is_empty())
         .ok_or_else(|| {
             Error::Credential(format!(
-                "an SVID is read from a Workload API: name its socket, or set \
-                 {SPIFFE_ENDPOINT_SOCKET}"
+                "an SVID is read from the Workload API: its socket, or {SPIFFE_ENDPOINT_SOCKET}"
             ))
         })?;
     let api = WorkloadApi::new(socket, spiffe_id).map_err(Error::Credential)?;
@@ -278,30 +277,34 @@ pub(crate) fn from_lookup(
 ) -> Result<Arc<dyn Credential>, Error> {
     let [cert, key, chain, socket, spiffe_id, jwt] =
         [CERT, KEY, CHAIN, SPIFFE_SOCKET, SPIFFE_ID, JWT_FILE].map(&lookup);
-    let named: Vec<String> = [
-        (cert.is_some() || key.is_some() || chain.is_some())
-            .then(|| format!("a certificate ({CERT}, {KEY}, {CHAIN})")),
-        (socket.is_some() || spiffe_id.is_some())
-            .then(|| format!("an SVID ({SPIFFE_SOCKET}, {SPIFFE_ID})")),
-        jwt.is_some().then(|| format!("a JWT ({JWT_FILE})")),
-    ]
-    .into_iter()
-    .flatten()
-    .collect();
+    let groups: [&[(&str, &Option<String>)]; 3] = [
+        &[(CERT, &cert), (KEY, &key), (CHAIN, &chain)],
+        &[(SPIFFE_SOCKET, &socket), (SPIFFE_ID, &spiffe_id)],
+        &[(JWT_FILE, &jwt)],
+    ];
+    let named: Vec<&[(&str, &Option<String>)]> = groups
+        .into_iter()
+        .filter(|group| group.iter().any(|(_, value)| value.is_some()))
+        .collect();
     match named.len() {
         0 => {
             return Err(Error::Credential(format!(
-                "the environment names no credential: {CERT} with {KEY}, and {CHAIN} when the \
-                 certificate chains to its source's CA through intermediates; {SPIFFE_SOCKET}, \
-                 and {SPIFFE_ID} when it gives several SVIDs; or {JWT_FILE}. \
-                 {SPIFFE_ENDPOINT_SOCKET} alone is no credential"
+                "the environment names no credential: a certificate, {CERT} and {KEY} ({CHAIN} \
+                 for its intermediates); an SVID, {SPIFFE_SOCKET} ({SPIFFE_ID} when it gives \
+                 several); or a JWT, {JWT_FILE}. {SPIFFE_ENDPOINT_SOCKET} alone names none"
             )));
         }
         1 => {}
         _ => {
+            let set: Vec<&str> = named
+                .iter()
+                .flat_map(|group| group.iter())
+                .filter(|(_, value)| value.is_some())
+                .map(|(name, _)| *name)
+                .collect();
             return Err(Error::Credential(format!(
-                "the environment names more than one credential, {}: a client has one",
-                named.join(" and ")
+                "the environment names more than one credential ({}): a client has one",
+                set.join(", ")
             )));
         }
     }
@@ -311,15 +314,16 @@ pub(crate) fn from_lookup(
     if socket.is_some() || spiffe_id.is_some() {
         let socket = socket.ok_or_else(|| {
             Error::Credential(format!(
-                "{SPIFFE_ID} names an SVID of a Workload API: set {SPIFFE_SOCKET} too"
+                "an SVID is read from the Workload API {SPIFFE_SOCKET} names: {SPIFFE_ID} alone \
+                 names none"
             ))
         })?;
         return from_spiffe(Some(&socket), spiffe_id.as_deref());
     }
     match (cert, key) {
-        (Some(cert), Some(key)) => Ok(from_files(cert, key, chain.map(PathBuf::from))),
+        (Some(cert), Some(key)) => from_files(cert, key, chain.map(PathBuf::from)),
         _ => Err(Error::Credential(format!(
-            "a certificate is named with its key: {CERT} and {KEY} together"
+            "a certificate is named by both {CERT} and {KEY}"
         ))),
     }
 }

@@ -96,7 +96,7 @@ impl Authority {
         timeout: Duration,
     ) -> Result<Self, Error> {
         let platform = platform
-            .map(|platform| https_base("the platform endpoint", &platform))
+            .map(|platform| https_base("the Platform Plane's endpoint", &platform))
             .transpose()?;
         Ok(Self {
             platform,
@@ -140,8 +140,9 @@ impl Authority {
     ) -> Result<AuthorityPlane, Error> {
         let platform = self.platform.as_deref().ok_or_else(|| {
             Error::InvalidOption(format!(
-                "the credential asks its tokens at the Authority Plane the Platform Plane names: \
-                 set {PLATFORM_ENDPOINT} or the platform endpoint option"
+                "a credential that exchanges at the token endpoint needs the Platform Plane, \
+                 where the Authority Plane is read: ClientOptions::with_platform_endpoint or \
+                 {PLATFORM_ENDPOINT}"
             ))
         })?;
         let client = self.roots.http_client(None, self.timeout)?;
@@ -247,10 +248,7 @@ impl TokenEndpoint {
             )
         })?;
         if certificate.not_after() <= now() {
-            return Err(Error::Credential(format!(
-                "the certificate of {} has expired: no token is asked with it; renew it",
-                certificate.identifier()
-            )));
+            return Err(crate::auth::certificate_expired(certificate));
         }
         let form = vec![("client_id", certificate.identifier().to_owned())];
         self.exchange(form, Some(certificate)).await
@@ -451,8 +449,15 @@ fn token_refusal(status: u16, body: &[u8]) -> Refusal {
     };
     let code: Option<String> = text(["error", "code"]);
     let message: Option<String> = text(["error_description", "message"]);
+    // The token endpoint refuses a request with 400 and a credential with 401 or 403; any other
+    // answer is an Authority Plane that could not answer, as a call that never reached it.
+    let error_class = match status {
+        400 => Refusal::VALIDATION,
+        401 | 403 => Refusal::AUTHORIZATION,
+        _ => Refusal::UNAVAILABLE,
+    };
     Refusal {
-        error_class: crate::client::http_class(status).to_owned(),
+        error_class: error_class.to_owned(),
         code: code.unwrap_or_else(|| Refusal::HTTP_STATUS.to_owned()),
         message: message.unwrap_or_else(|| "the Authority Plane issued no token".to_owned()),
         http_status: Some(status),
@@ -462,8 +467,11 @@ fn token_refusal(status: u16, body: &[u8]) -> Refusal {
 
 /// An `https://` address with no path, query or credentials, written without a trailing `/`.
 pub(crate) fn https_base(what: &str, url: &str) -> Result<String, Error> {
-    let parsed = reqwest::Url::parse(url)
-        .map_err(|error| Error::InvalidOption(format!("{what} {url:?}: {error}")))?;
+    let parsed = reqwest::Url::parse(url).map_err(|_| {
+        Error::InvalidOption(format!(
+            "{what} is an https:// address with no path, query, fragment or user: not {url:?}"
+        ))
+    })?;
     let bare = parsed.scheme() == "https"
         && parsed.host_str().is_some()
         && matches!(parsed.path(), "" | "/")
@@ -473,7 +481,7 @@ pub(crate) fn https_base(what: &str, url: &str) -> Result<String, Error> {
         && parsed.password().is_none();
     if !bare {
         return Err(Error::InvalidOption(format!(
-            "{what} {url:?} is not an https:// address with no path, query or credentials"
+            "{what} is an https:// address with no path, query, fragment or user: not {url:?}"
         )));
     }
     Ok(url.trim_end_matches('/').to_owned())

@@ -2,8 +2,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! A certificate with its key and chain, and the two built-ins that show one: the certificate kept
-//! in files, and the X.509-SVID of the SPIFFE Workload API. Each is read again whenever the client
-//! asks for it, so a certificate replaced on disk or an SVID rotated is the one the next connection
+//! in files, read when the credential is made, and the X.509-SVID of the SPIFFE Workload API. Each
+//! is read again whenever the client asks for it, so a certificate replaced on disk or an SVID rotated is the one the next connection
 //! shows and the next token is bound to; while what is read does not hold a certificate and its
 //! key, as halfway through a replacement, the one held serves until it expires.
 
@@ -197,13 +197,23 @@ pub(super) struct CertificateFiles {
 }
 
 impl CertificateFiles {
-    pub(super) fn new(certificate: PathBuf, key: PathBuf, chain: Option<PathBuf>) -> Self {
-        Self {
+    /// The files, read now: a missing, unreadable or wrong file is refused when the credential is
+    /// made, not at its first call.
+    pub(super) fn new(
+        certificate: PathBuf,
+        key: PathBuf,
+        chain: Option<PathBuf>,
+    ) -> Result<Self, Error> {
+        let files = Self {
             certificate,
             key,
             chain,
             held: Held::default(),
-        }
+        };
+        files
+            .held
+            .current(files.read(), &files.certificate.display().to_string())?;
+        Ok(files)
     }
 
     fn read(&self) -> Result<(Vec<u8>, Zeroizing<Vec<u8>>), Error> {

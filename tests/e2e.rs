@@ -56,6 +56,7 @@ fn developer() -> Arc<dyn Credential> {
         format!("{tls}/developer.key"),
         None,
     )
+    .expect("the developer's certificate and key are read")
 }
 
 fn ask(id: &str) -> EvaluateRequest {

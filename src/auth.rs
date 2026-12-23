@@ -14,7 +14,8 @@
 //! thumbprint of the proof key, so a token is never sent on a listener of another profile, beside a
 //! certificate it does not name, or with proofs of a key it is not bound to. A token is held only when it is bound as asked and has not
 //! expired; none outlives the certificate shown, none is asked with an expired one, and while the
-//! credential cannot give another the one held serves until it ends. Nothing here prints a token.
+//! Authority Plane is unavailable (a refusal of class `unavailable`) the one held serves until it
+//! ends; any other failure, a refusal above all, drops it. Nothing here prints a token.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -73,6 +74,47 @@ pub(crate) fn now() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |elapsed| elapsed.as_secs())
+}
+
+/// `seconds` since the epoch as RFC 3339 in UTC, to the second: how a refusal names a time.
+pub(crate) fn utc(seconds: u64) -> String {
+    let days = i64::try_from(seconds / 86_400).unwrap_or(i64::MAX / 2);
+    let of_day = seconds % 86_400;
+    // Howard Hinnant's civil_from_days: the proleptic Gregorian date of a day since 1970-01-01.
+    let shifted = days + 719_468;
+    let era = shifted.div_euclid(146_097);
+    let of_era = shifted.rem_euclid(146_097);
+    let year_of_era = (of_era - of_era / 1_460 + of_era / 36_524 - of_era / 146_096) / 365;
+    let of_year = of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
+    let shifted_month = (5 * of_year + 2) / 153;
+    let day = of_year - (153 * shifted_month + 2) / 5 + 1;
+    let month = if shifted_month < 10 {
+        shifted_month + 3
+    } else {
+        shifted_month - 9
+    };
+    let year = year_of_era + era * 400 + i64::from(month <= 2);
+    format!(
+        "{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}Z",
+        of_day / 3_600,
+        of_day % 3_600 / 60,
+        of_day % 60
+    )
+}
+
+/// The refusal of a token asked with a certificate that has expired: the caller's to renew.
+pub(crate) fn certificate_expired(certificate: &Certificate) -> Error {
+    Error::Refusal(Refusal::usage(format!(
+        "the certificate of {} expired at {}: no new token is asked with it; renew the certificate",
+        certificate.identifier(),
+        utc(certificate.not_after())
+    )))
+}
+
+/// Whether `error` says the Authority Plane, or the Platform Plane that names it, could not answer:
+/// a refusal of class `unavailable`, while the token held serves until it ends.
+fn unavailable(error: &Error) -> bool {
+    matches!(error, Error::Refusal(refusal) if refusal.error_class == Refusal::UNAVAILABLE)
 }
 
 impl Auth {
@@ -152,7 +194,8 @@ impl Auth {
     }
 
     /// The token toward the resource bound as `binding` asks: the one held while it serves, else a
-    /// new one; while the credential cannot give another, the one held serves until it ends.
+    /// new one; while the Authority Plane is unavailable, the one held serves until it ends, and a
+    /// refusal drops it.
     async fn token(
         &self,
         binding: Binding,
@@ -184,8 +227,13 @@ impl Auth {
                 Ok(token)
             }
             Err(error) => match tokens.get(&key).filter(|held| held.valid(now)) {
-                Some(held) => Ok(held.token.clone()),
-                None => Err(error),
+                Some(held) if unavailable(&error) => Ok(held.token.clone()),
+                _ => {
+                    // Refused, not unreachable: the credential is no longer admitted, so the token
+                    // held is not sent again.
+                    tokens.remove(&key);
+                    Err(error)
+                }
             },
         }
     }
@@ -201,10 +249,7 @@ impl Auth {
     ) -> Result<Token, Error> {
         if let Some(certificate) = certificate {
             if certificate.not_after() <= now {
-                return Err(Error::Credential(format!(
-                    "the certificate of {} has expired: no token is asked with it; renew it",
-                    certificate.identifier()
-                )));
+                return Err(certificate_expired(certificate));
             }
         }
         let endpoint = TokenEndpoint::new(

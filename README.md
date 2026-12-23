@@ -247,7 +247,8 @@ Four are built in, each named by what it is:
 A JWT's provider is a function of the application that gives one JWT each time a token is asked, `credential::from_jwt_provider(|| async { … })`.
 A private key and a JWT file are read only as the Permguard CLI reads its own: the reader's own file, named, not linked to, that nobody else may read (`chmod 600`), or a file root owns that its group may only read (`chmod 440`), as an orchestrator mounts a secret; any other is refused, and the refusal says which `chmod` to run.
 On Windows the owner-only rule is the file's access list: the Java and .NET SDKs refuse a file whose access list lets anybody but its owner, SYSTEM and the Administrators read it; the Go, Node, Python and Rust SDKs, whose standard libraries read no access list, do not check it there, and the deployment keeps the file its owner's.
-A token given comes with what its one `cnf` names, `credential::ProofKey::from_pem(key)` for a `DPoP` token's `jkt`, `credential::Certificate::from_pem(chain, key)` for a certificate-bound one's `x5t#S256`; any other, or one that is no access token (`typ` `at+jwt`) with its `aud` and `exp`, is refused when the credential is made, and one for another data plane than the `resource` when it is sent.
+A token given comes with what its one `cnf` names, `credential::ProofKey::from_pem(key)` for a `DPoP` token's `jkt`, `credential::Certificate::from_pem(chain, key)` for a certificate-bound one's `x5t#S256`; any other, or one that is no access token (`typ` `at+jwt`) with its `exp` and its `aud`, a string or an array of one, is refused when the credential is made.
+It is sent only to its own `aud`, refused `usage` toward another, and until it expires, refused `unauthenticated` after.
 A credential that exchanges itself for a token also needs `PERMGUARD_PLATFORM_ENDPOINT`, the Platform Plane's address: there the client reads the Authority Plane's address and issuer, and reads them again every five minutes; a token given needs none.
 
 `with_resource` names the data plane's identifier, the token's `resource`: the client never takes it from what the server says, and trusts the server by its DNS name.
@@ -262,15 +263,18 @@ How a token is asked and travels depends on the data plane's listener, which the
 | Certificate, SVID                | `tls_client_auth`, the certificate shown, `client_id` its URI SAN | a token bound to its key (`cnf.jkt`), with a DPoP proof  | a token bound to it (`cnf.x5t#S256`), beside it |
 | JWT                              | `private_key_jwt`, the JWT a client assertion with a DPoP proof   | a token bound to the credential's key, with a DPoP proof | refused: `tls_client_certificate_required`      |
 | Token given with its key         | none                                                              | itself, with proofs of its key                           | refused: `tls_client_certificate_required`      |
-| Token given with its certificate | none                                                              | refused: it reaches mTLS listeners only                  | itself, beside its certificate                  |
+| Token given with its certificate | none                                                              | refused, `usage`: it reaches mTLS listeners only         | itself, beside its certificate                  |
 
 Every token is bound to a key: none is sent without `cnf`, and the client checks every token its credential gives is bound as it asked before it sends it.
 A certificate or an SVID is always offered on the wire.
-Files are read again when they change, and an SVID once half its validity has passed: a new certificate gets a new token and a new connection.
+A certificate, its key and its chain are read when the credential is made, so a missing or wrong file is refused then, and again when they change; an SVID once half its validity has passed: a new certificate gets a new token and a new connection.
+While what is read holds no certificate and its key, as halfway through a replacement, the certificate held serves until it expires.
 A JWT is spent at the token endpoint: its file is read again, or its provider asked again, for every token, and its tokens are bound to an EC P-256 key the credential makes once, in memory.
 A DPoP proof carries the nonce its connection's replica gave: refused `use_dpop_nonce`, the call is signed again with the new nonce and sent once more on the same connection, and a second refusal is the answer.
 Its proofs follow Permguard's DPoP vectors, in [tests/vectors](tests/vectors): an EC P-256 or P-384 key signs `ES256` or `ES384`, an Ed25519 key `EdDSA`, an RSA key `PS256`.
-No token is asked with an expired certificate, and none outlives it.
+No token is asked with an expired certificate, refused `usage`, and none outlives it.
+While the Authority Plane cannot answer, a refusal of class `unavailable`, the token held serves until it ends; any other failure to get a new one, such as `invalid_client` for an identity suspended, drops it.
+A credential misconfigured when it is made is an `Error::Credential` naming what to fix; a call the client refuses before anything is sent is an `Error::Refusal` with its code, `usage`, `tls_client_certificate_required` or `unauthenticated`, as in every Permguard SDK.
 
 ### A credential of your own
 
@@ -299,7 +303,8 @@ impl HandedJwt {
 
     /// The JWT the platform hands at `self.url` now: its own call, with its own client.
     async fn handed(&self) -> Result<String, Error> {
-        todo!("ask the platform at {} for the JWT it hands this workload", self.url)
+        let jwt = reqwest::get(&self.url).await?.error_for_status()?.text().await?;
+        Ok(jwt.trim().to_owned())
     }
 }
 
@@ -314,6 +319,7 @@ impl Credential for HandedJwt {
 
     fn token<'a>(&'a self, request: &'a TokenRequest) -> BoxFuture<'a, Result<Token, Error>> {
         Box::pin(async move {
+            // A JWT is spent at the token endpoint: one asked of the platform for each token.
             let jwt = self.handed().await?;
             request.endpoint().exchange_assertion(&jwt).await
         })
@@ -328,7 +334,7 @@ let client = Client::with_options(
 )?;
 ```
 
-With no certificate to show, it reaches TLS listeners only, as a built-in JWT does.
+`with_credential` takes it as it takes a built-in; with no certificate to show, it reaches TLS listeners only, as a built-in JWT does.
 
 ## Identifiers and selectors
 

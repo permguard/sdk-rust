@@ -303,6 +303,8 @@ struct AuthorityState {
     /// An `aud` other than the one asked.
     audience: Option<String>,
     issuer: Option<String>,
+    /// A status every token request is answered with, `invalid_client` for a 401.
+    refuse: Option<StatusCode>,
 }
 
 type Shared<T> = Arc<Mutex<T>>;
@@ -314,7 +316,10 @@ async fn platform(State(state): State<Shared<AuthorityState>>) -> Json<Value> {
         "platform": "permguard://acme.com/global/eu-west-1/platform-plane",
         "org": "acme.com",
         "partition": "global",
+        // Required by the contract, of no use to a client, which reads past it, as it reads past
+        // a member it does not know (D-G6.s-7).
         "infrastructure": { "sources": [{ "name": "acme-ca", "kind": "x509" }] },
+        "later": { "a member": "of a later minor version" },
         "authority": { "identifier": AUTHORITY, "url": url, "issuer": ISSUER },
         "audit": { "identifier": "permguard://acme.com/global/eu-west-1/audit-plane", "peer": "https://a", "url": "https://a", "history": [] },
         "inventory": { "identifier": "permguard://acme.com/global/eu-west-1/inventory-plane", "peer": "https://i", "url": "https://i", "history": [] },
@@ -346,6 +351,14 @@ async fn token(
 ) -> Response {
     let mut state = state.lock().unwrap();
     assert_eq!(form["grant_type"], "client_credentials");
+    if let Some(status) = state.refuse {
+        let error = if status == StatusCode::UNAUTHORIZED {
+            "invalid_client"
+        } else {
+            "server_error"
+        };
+        return oauth_error(status, error, None);
+    }
     assert!(
         headers.get("authorization").is_none(),
         "no secret is sent at /token"
@@ -723,7 +736,7 @@ impl Lab {
         let (certificate, key) = (self.files.join("orders.pem"), self.files.join("orders.key"));
         std::fs::write(&certificate, &issued.pem).unwrap();
         write_private(&key, issued.key.as_bytes());
-        credential::from_files(certificate, key, None)
+        credential::from_files(certificate, key, None).unwrap()
     }
 
     /// A JWT of `billing` in its file, owner-only, as an issuer's agent writes it.
@@ -762,6 +775,19 @@ fn refusal(error: Error) -> Refusal {
     match error {
         Error::Refusal(refusal) => refusal,
         other => panic!("expected a refusal, got {other:?}"),
+    }
+}
+
+/// A refusal names a time in RFC 3339, UTC, to the second.
+#[test]
+fn a_time_is_named_in_rfc_3339_utc() {
+    for (seconds, named) in [
+        (0, "1970-01-01T00:00:00Z"),
+        (951_782_400, "2000-02-29T00:00:00Z"),
+        (1_798_761_599, "2026-12-31T23:59:59Z"),
+        (4_102_531_199, "2100-01-01T23:59:59Z"),
+    ] {
+        assert_eq!(crate::auth::utc(seconds), named);
     }
 }
 
@@ -844,6 +870,20 @@ fn the_environment_names_exactly_one_credential() {
     let jwt = files.join("billing.jwt");
     write_private(&jwt, issuer_jwt(BILLING, "j1").as_bytes());
     let jwt = jwt.display().to_string();
+    let issued = Ca::new().issue(&[], Some(ORDERS), &rcgen::PKCS_ECDSA_P256_SHA256, false);
+    let (cert, key, chain) = (
+        files.join("c.pem"),
+        files.join("c.key"),
+        files.join("chain.pem"),
+    );
+    std::fs::write(&cert, &issued.pem).unwrap();
+    std::fs::write(&chain, "").unwrap();
+    write_private(&key, issued.key.as_bytes());
+    let (cert, key, chain) = (
+        cert.display().to_string(),
+        key.display().to_string(),
+        chain.display().to_string(),
+    );
     let read = |pairs: &[(&str, &str)]| {
         credential::from_lookup(|name| {
             pairs
@@ -855,18 +895,18 @@ fn the_environment_names_exactly_one_credential() {
     for (pairs, built) in [
         (
             &[
-                ("PERMGUARD_CREDENTIAL_CERT", "/c.pem"),
-                ("PERMGUARD_CREDENTIAL_KEY", "/c.key"),
+                ("PERMGUARD_CREDENTIAL_CERT", cert.as_str()),
+                ("PERMGUARD_CREDENTIAL_KEY", key.as_str()),
             ][..],
             "CertificateFiles",
         ),
         (
             &[
-                ("PERMGUARD_CREDENTIAL_CERT", "/c.pem"),
-                ("PERMGUARD_CREDENTIAL_KEY", "/c.key"),
-                ("PERMGUARD_CREDENTIAL_CHAIN", "/chain.pem"),
+                ("PERMGUARD_CREDENTIAL_CERT", cert.as_str()),
+                ("PERMGUARD_CREDENTIAL_KEY", key.as_str()),
+                ("PERMGUARD_CREDENTIAL_CHAIN", chain.as_str()),
             ][..],
-            "chain: Some(\"/chain.pem\")",
+            "chain: Some(",
         ),
         (
             &[(
@@ -899,19 +939,21 @@ fn the_environment_names_exactly_one_credential() {
             "{pairs:?}: {credential:?}"
         );
     }
+    // D-G6.s-8: the same words in the six SDKs.
     let none = [
-        "PERMGUARD_CREDENTIAL_CERT",
-        "PERMGUARD_CREDENTIAL_KEY",
-        "PERMGUARD_CREDENTIAL_CHAIN",
-        "PERMGUARD_CREDENTIAL_SPIFFE_SOCKET",
-        "PERMGUARD_CREDENTIAL_SPIFFE_ID",
-        "PERMGUARD_CREDENTIAL_JWT_FILE",
-        "SPIFFE_ENDPOINT_SOCKET alone is no credential",
+        "the environment names no credential: a certificate, PERMGUARD_CREDENTIAL_CERT and \
+         PERMGUARD_CREDENTIAL_KEY (PERMGUARD_CREDENTIAL_CHAIN for its intermediates); an SVID, \
+         PERMGUARD_CREDENTIAL_SPIFFE_SOCKET (PERMGUARD_CREDENTIAL_SPIFFE_ID when it gives \
+         several); or a JWT, PERMGUARD_CREDENTIAL_JWT_FILE. SPIFFE_ENDPOINT_SOCKET alone names \
+         none",
     ];
     let both = &[
-        "more than one credential",
-        "PERMGUARD_CREDENTIAL_CERT",
-        "PERMGUARD_CREDENTIAL_JWT_FILE",
+        "the environment names more than one credential (PERMGUARD_CREDENTIAL_CERT, \
+         PERMGUARD_CREDENTIAL_KEY, PERMGUARD_CREDENTIAL_JWT_FILE): a client has one",
+    ][..];
+    let pair = &[
+        "a certificate is named by both PERMGUARD_CREDENTIAL_CERT and \
+         PERMGUARD_CREDENTIAL_KEY",
     ][..];
     let missing = format!("the JWT file {}", files.join("none.jwt").display());
     for (pairs, says) in [
@@ -923,20 +965,17 @@ fn the_environment_names_exactly_one_credential() {
             )][..],
             &none[..],
         ),
-        (
-            &[("PERMGUARD_CREDENTIAL_CERT", "/c.pem")][..],
-            &["PERMGUARD_CREDENTIAL_CERT and PERMGUARD_CREDENTIAL_KEY together"][..],
-        ),
-        (
-            &[("PERMGUARD_CREDENTIAL_CHAIN", "/chain.pem")][..],
-            &["PERMGUARD_CREDENTIAL_CERT and PERMGUARD_CREDENTIAL_KEY together"][..],
-        ),
+        (&[("PERMGUARD_CREDENTIAL_CERT", "/c.pem")][..], pair),
+        (&[("PERMGUARD_CREDENTIAL_CHAIN", "/chain.pem")][..], pair),
         (
             &[(
                 "PERMGUARD_CREDENTIAL_SPIFFE_ID",
                 "spiffe://acme.com/ns/checkout/sa/checkout",
             )][..],
-            &["set PERMGUARD_CREDENTIAL_SPIFFE_SOCKET too"][..],
+            &[
+                "an SVID is read from the Workload API PERMGUARD_CREDENTIAL_SPIFFE_SOCKET names: \
+               PERMGUARD_CREDENTIAL_SPIFFE_ID alone names none",
+            ][..],
         ),
         (
             &[
@@ -945,6 +984,16 @@ fn the_environment_names_exactly_one_credential() {
                 ("PERMGUARD_CREDENTIAL_JWT_FILE", jwt.as_str()),
             ][..],
             both,
+        ),
+        (
+            &[
+                ("PERMGUARD_CREDENTIAL_KEY", "/c.key"),
+                ("PERMGUARD_CREDENTIAL_JWT_FILE", jwt.as_str()),
+            ][..],
+            &[
+                "the environment names more than one credential (PERMGUARD_CREDENTIAL_KEY, \
+               PERMGUARD_CREDENTIAL_JWT_FILE): a client has one",
+            ][..],
         ),
         (
             &[("PERMGUARD_CREDENTIAL_SPIFFE_SOCKET", "unix://relative")][..],
@@ -1253,6 +1302,87 @@ async fn a_token_is_renewed_when_a_third_of_its_lifetime_is_left() {
     assert_eq!(lab.issued().len(), 2, "asked again with a third left");
 }
 
+/// D-G6.s-2: while the Authority Plane cannot answer (a 5xx, class `unavailable`) the token held
+/// serves until it ends; a refusal (`invalid_client`) drops it, so nothing is sent with it again.
+#[tokio::test]
+async fn a_held_token_serves_while_the_authority_plane_is_unavailable_and_a_refusal_drops_it() {
+    let lab = Lab::start("unavailable", ClientAuth::Required).await;
+    lab.authority.lock().unwrap().expires_in = 6;
+    let client = lab.client(
+        &lab.http,
+        lab.certificate(&rcgen::PKCS_ECDSA_P256_SHA256, false),
+    );
+    assert!(client.evaluate(&ask()).await.unwrap().decision);
+    tokio::time::sleep(std::time::Duration::from_millis(4_100)).await;
+    for status in [
+        StatusCode::INTERNAL_SERVER_ERROR,
+        StatusCode::SERVICE_UNAVAILABLE,
+    ] {
+        lab.authority.lock().unwrap().refuse = Some(status);
+        assert!(
+            client.evaluate(&ask()).await.unwrap().decision,
+            "{status}: the token held serves"
+        );
+    }
+    assert_eq!(lab.plane.lock().unwrap().served.len(), 3);
+    lab.authority.lock().unwrap().refuse = Some(StatusCode::UNAUTHORIZED);
+    let refused = refusal(client.evaluate(&ask()).await.unwrap_err());
+    assert_eq!(
+        (refused.error_class.as_str(), refused.code.as_str()),
+        (Refusal::AUTHORIZATION, "invalid_client")
+    );
+    lab.authority.lock().unwrap().refuse = Some(StatusCode::SERVICE_UNAVAILABLE);
+    let refused = refusal(client.evaluate(&ask()).await.unwrap_err());
+    assert_eq!(
+        refused.error_class,
+        Refusal::UNAVAILABLE,
+        "the refusal dropped the token held"
+    );
+    assert_eq!(lab.plane.lock().unwrap().served.len(), 3);
+    assert_eq!(lab.issued().len(), 1);
+}
+
+/// D-G6.s-3: the files are read when the credential is made, a missing one refused then, and again
+/// when they change; while what is read is no certificate, as halfway through a replacement, the
+/// one held serves until it expires.
+#[tokio::test]
+async fn certificate_files_are_read_when_made_and_again_when_they_change() {
+    let files = directory("files");
+    let (certificate, key) = (files.join("orders.pem"), files.join("orders.key"));
+    let Err(Error::Credential(why)) = credential::from_files(&certificate, &key, None) else {
+        panic!("a certificate that is not there is refused when the credential is made");
+    };
+    assert!(why.contains(&certificate.display().to_string()), "{why}");
+    let ca = Ca::new();
+    for expired in [false, true] {
+        let issued = ca.issue(&[], Some(ORDERS), &rcgen::PKCS_ECDSA_P256_SHA256, expired);
+        std::fs::write(&certificate, &issued.pem).unwrap();
+        write_private(&key, issued.key.as_bytes());
+        let credential = credential::from_files(&certificate, &key, None).unwrap();
+        let held = credential.certificate().await.unwrap().unwrap();
+        assert_eq!(held.x5t(), sha256_base64url(&issued.der));
+        std::fs::write(&certificate, "-----BEGIN CERT").unwrap();
+        let read = credential.certificate().await;
+        if expired {
+            assert!(
+                matches!(&read, Err(Error::Credential(why)) if why.contains("orders.pem")),
+                "{read:?}"
+            );
+            continue;
+        }
+        assert_eq!(read.unwrap().unwrap().x5t(), held.x5t(), "the one held");
+        let renewed = ca.issue(&[], Some(ORDERS), &rcgen::PKCS_ECDSA_P256_SHA256, false);
+        std::fs::write(&certificate, &renewed.pem).unwrap();
+        write_private(&key, renewed.key.as_bytes());
+        assert_eq!(
+            credential.certificate().await.unwrap().unwrap().x5t(),
+            sha256_base64url(&renewed.der),
+            "a replaced certificate is read again"
+        );
+    }
+    let _ = std::fs::remove_dir_all(&files);
+}
+
 /// A token that is not what was asked, for another Plane or from another issuer than the one the
 /// Platform Plane publishes, is refused and never sent; so is any token asked with an expired
 /// certificate, which asks none.
@@ -1285,10 +1415,21 @@ async fn a_token_not_asked_for_is_refused_and_an_expired_certificate_asks_none()
         lab.certificate(&rcgen::PKCS_ECDSA_P256_SHA256, true),
     );
     let issued = lab.issued().len();
-    assert!(matches!(
-        expired.evaluate(&ask()).await,
-        Err(Error::Credential(why)) if why.contains("expired")
-    ));
+    let refused = refusal(expired.evaluate(&ask()).await.unwrap_err());
+    assert_eq!(
+        (refused.error_class.as_str(), refused.code.as_str()),
+        (Refusal::VALIDATION, Refusal::USAGE)
+    );
+    assert!(
+        refused
+            .message
+            .starts_with(&format!("the certificate of {ORDERS} expired at "))
+            && refused
+                .message
+                .ends_with("Z: no new token is asked with it; renew the certificate"),
+        "{}",
+        refused.message
+    );
     assert_eq!(lab.issued().len(), issued);
 }
 
@@ -1319,7 +1460,10 @@ async fn a_resource_outside_the_platforms_partition_is_refused() {
 /// `https://` address, and a credential without the Data Plane its tokens are for.
 #[test]
 fn the_resource_and_the_platform_are_checked_when_the_client_is_built() {
-    let credential = || credential::from_files("/orders.pem", "/orders.key", None);
+    let credential = || {
+        credential::from_jwt_provider(|| async { Ok(String::new()) })
+            .expect("a provider is read only when a token is asked")
+    };
     let build = |resource: &str, platform: Option<&str>| {
         let mut options = ClientOptions::default()
             .with_resource(resource)
@@ -1344,6 +1488,16 @@ fn the_resource_and_the_platform_are_checked_when_the_client_is_built() {
         build(DATA_PLANE, Some("http://p.acme.com")),
         Err(Error::InvalidOption(_))
     ));
+    // D-G6.s-10: the same words in the six SDKs.
+    let Err(Error::InvalidOption(why)) = build(DATA_PLANE, Some("https://p.acme.com/platform"))
+    else {
+        panic!("a Platform Plane with a path is refused");
+    };
+    assert_eq!(
+        why,
+        "the Platform Plane's endpoint is an https:// address with no path, query, fragment or \
+         user: not \"https://p.acme.com/platform\""
+    );
     assert!(build(DATA_PLANE, Some("https://p.acme.com")).is_ok());
     // A credential's tokens need the Data Plane they are for.
     assert!(matches!(
@@ -1496,21 +1650,37 @@ async fn a_token_given_with_its_key_goes_with_proofs_of_it_and_is_never_renewed(
     );
 
     let elsewhere = "permguard://acme.com/global/eu-west-1/data-plane/billing-dp-02";
-    let refused = client(elsewhere, given(DATA_PLANE, crate::auth::now() + 600))
-        .evaluate(&ask())
-        .await
-        .unwrap_err();
-    assert!(
-        matches!(&refused, Error::Credential(why) if why.contains(&format!("is for {DATA_PLANE}, not {elsewhere}"))),
-        "{refused}"
+    let refused = refusal(
+        client(elsewhere, given(DATA_PLANE, crate::auth::now() + 600))
+            .evaluate(&ask())
+            .await
+            .unwrap_err(),
     );
-    let refused = client(DATA_PLANE, given(DATA_PLANE, crate::auth::now() - 1))
-        .evaluate(&ask())
-        .await
-        .unwrap_err();
-    assert!(
-        matches!(&refused, Error::Credential(why) if why.contains("never renewed")),
-        "{refused}"
+    assert_eq!(
+        (refused.error_class.as_str(), refused.code.as_str()),
+        (Refusal::VALIDATION, Refusal::USAGE)
+    );
+    assert_eq!(
+        refused.message,
+        format!("the token given is not for {elsewhere}: its `aud` names another destination")
+    );
+    let ended = crate::auth::now() - 1;
+    let refused = refusal(
+        client(DATA_PLANE, given(DATA_PLANE, ended))
+            .evaluate(&ask())
+            .await
+            .unwrap_err(),
+    );
+    assert_eq!(
+        (refused.error_class.as_str(), refused.code.as_str()),
+        (Refusal::AUTHORIZATION, Refusal::UNAUTHENTICATED)
+    );
+    assert_eq!(
+        refused.message,
+        format!(
+            "the token given expired at {}: a token given is never renewed",
+            crate::auth::utc(ended)
+        )
     );
 }
 
@@ -1543,9 +1713,17 @@ async fn a_token_given_with_its_certificate_goes_beside_it_on_mtls_only() {
             if reaches {
                 assert!(answer.unwrap().decision, "{endpoint}");
             } else {
-                assert!(
-                    matches!(&answer, Err(Error::Credential(why)) if why.contains("mutual TLS only")),
-                    "{answer:?}"
+                // D-G6.s-1: the same code and words in the six SDKs.
+                let refused = refusal(answer.unwrap_err());
+                assert_eq!(
+                    (refused.error_class.as_str(), refused.code.as_str()),
+                    (Refusal::VALIDATION, Refusal::USAGE)
+                );
+                assert_eq!(
+                    refused.message,
+                    "the token given is bound to its certificate (cnf.x5t#S256) and is sent \
+                     beside it to listeners with mutual TLS only: this listener asks for no \
+                     client certificate"
                 );
             }
         }
@@ -2067,7 +2245,7 @@ async fn a_certificate_is_shown_with_its_chain() {
     for endpoint in [lab.http.clone(), lab.grpc.clone()] {
         let client = lab.client(
             &endpoint,
-            credential::from_files(&certificate, &key, Some(chain.clone())),
+            credential::from_files(&certificate, &key, Some(chain.clone())).unwrap(),
         );
         assert!(
             client.evaluate(&ask()).await.unwrap().decision,
@@ -2080,7 +2258,10 @@ async fn a_certificate_is_shown_with_its_chain() {
             .iter()
             .all(|claims| claims["cnf"] == json!({ "x5t#S256": x5t }))
     );
-    let without = lab.client(&lab.http, credential::from_files(&certificate, &key, None));
+    let without = lab.client(
+        &lab.http,
+        credential::from_files(&certificate, &key, None).unwrap(),
+    );
     assert!(
         without.evaluate(&ask()).await.is_err(),
         "without its intermediate the listener refuses the certificate"

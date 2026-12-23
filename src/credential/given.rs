@@ -13,10 +13,10 @@ use std::sync::Arc;
 use zeroize::Zeroizing;
 
 use super::{Binding, BoxFuture, Certificate, Credential, Token, TokenRequest, TokenType};
-use crate::auth::now;
+use crate::auth::{now, utc};
 use crate::dpop::ProofKey;
 use crate::endpoint::access_token_claims;
-use crate::error::Error;
+use crate::error::{Error, Refusal};
 
 /// What a token given is bound to, and comes with.
 enum Bound {
@@ -84,7 +84,9 @@ fn read(
         },
         _ => None,
     }
-    .ok_or_else(|| refused("names no `aud`, the one Plane it is for"))?;
+    .ok_or_else(|| {
+        refused("names no `aud`, the one Plane it is for: a string, or an array of one")
+    })?;
     let expires_at = claims["exp"]
         .as_u64()
         .ok_or_else(|| refused("names no `exp`"))?;
@@ -125,22 +127,17 @@ impl Credential for Given {
         })
     }
 
-    /// Itself until it expires, toward the Plane it is for and the listener its binding reaches.
+    /// Itself until it expires, toward the Plane it is for and the listener its binding reaches:
+    /// refused, before anything is sent, toward another Plane (`usage`), toward a listener its
+    /// binding does not reach (`usage`, or `tls_client_certificate_required` toward mTLS), and
+    /// once it has expired (`unauthenticated`).
     fn token<'a>(&'a self, request: &'a TokenRequest) -> BoxFuture<'a, Result<Token, Error>> {
         Box::pin(async move {
             let resource = request.resource().to_string();
             if self.audience != resource {
-                return Err(Error::Credential(format!(
-                    "the token given is for {}, not {resource}",
-                    self.audience
-                )));
-            }
-            if self.expires_at <= now() {
-                return Err(Error::Credential(
-                    "the token given has expired, and a token given is never renewed: give \
-                     another"
-                        .to_owned(),
-                ));
+                return Err(Error::Refusal(Refusal::usage(format!(
+                    "the token given is not for {resource}: its `aud` names another destination"
+                ))));
             }
             let (token_type, bound) = match (&self.bound, request.binding()) {
                 (Bound::Key(key), Binding::Dpop) => (TokenType::Dpop, key.jkt().to_owned()),
@@ -153,13 +150,20 @@ impl Credential for Given {
                     ));
                 }
                 (Bound::Certificate(_), Binding::Dpop) => {
-                    return Err(Error::Credential(
-                        "the token given is bound to a certificate, and reaches listeners with \
-                         mutual TLS only: give a token bound to a key toward this one"
+                    return Err(Error::Refusal(Refusal::usage(
+                        "the token given is bound to its certificate (cnf.x5t#S256) and is sent \
+                         beside it to listeners with mutual TLS only: this listener asks for no \
+                         client certificate"
                             .to_owned(),
-                    ));
+                    )));
                 }
             };
+            if self.expires_at <= now() {
+                return Err(Error::Refusal(Refusal::unauthenticated(format!(
+                    "the token given expired at {}: a token given is never renewed",
+                    utc(self.expires_at)
+                ))));
+            }
             Ok(Token::new(
                 self.token.as_str(),
                 token_type,
