@@ -106,7 +106,7 @@ pub(crate) fn utc(seconds: u64) -> String {
 pub(crate) fn certificate_expired(certificate: &Certificate) -> Error {
     Error::Refusal(Refusal::usage(format!(
         "the certificate of {} expired at {}: no new token is asked with it; renew the certificate",
-        certificate.identifier(),
+        certificate.named(),
         utc(certificate.not_after())
     )))
 }

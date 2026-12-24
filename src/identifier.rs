@@ -14,7 +14,7 @@ use std::str::FromStr;
 
 use crate::error::Refusal;
 
-const SCHEME: &str = "permguard://";
+pub(crate) const SCHEME: &str = "permguard://";
 /// The longest text of any form, in bytes, as a SPIFFE ID.
 pub const MAX_BYTES: usize = 2048;
 

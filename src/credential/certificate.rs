@@ -24,11 +24,14 @@ use crate::error::Error;
 use crate::spiffe::WorkloadApi;
 
 /// A certificate with its key and chain: the client certificate a connection shows, and what a
-/// token toward an mTLS listener is bound to. Its one URI SAN is the identifier it proves, the
-/// `client_id` at the token endpoint. Nothing prints its key: `Debug` shows its identifier, its
-/// thumbprint and its end of validity.
+/// token toward an mTLS listener is bound to. Its `client_id` at the token endpoint is the
+/// Permguard ID its one `permguard://` URI SAN names, or an X.509-SVID's SPIFFE ID; a certificate
+/// an external PKI names by its own names, a URI or a DNS name its Identity Source's rules map,
+/// names none and is sent without one (`req1-iam-community.md` An external PKI, 5. Exchange it
+/// for a token, step 4). Nothing prints its key: `Debug` shows its `client_id`, its thumbprint and
+/// its end of validity.
 pub struct Certificate {
-    identifier: String,
+    client_id: Option<String>,
     chain_pem: Vec<u8>,
     key_pem: Zeroizing<Vec<u8>>,
     chain: Vec<CertificateDer<'static>>,
@@ -40,7 +43,7 @@ pub struct Certificate {
 impl std::fmt::Debug for Certificate {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Certificate")
-            .field("identifier", &self.identifier)
+            .field("client_id", &self.client_id)
             .field("x5t", &self.x5t)
             .field("not_after", &self.not_after)
             .finish_non_exhaustive()
@@ -49,8 +52,8 @@ impl std::fmt::Debug for Certificate {
 
 impl Certificate {
     /// The certificate of the PEM texts `chain_pem`, the certificate first and its intermediates
-    /// after it, and `key_pem`, its private key: refused unless the certificate holds exactly one
-    /// URI SAN and the key is the certificate's.
+    /// after it, and `key_pem`, its private key: refused when the certificate names two Permguard
+    /// IDs as URI SANs, or the key is not the certificate's.
     pub fn from_pem(
         chain_pem: impl Into<Vec<u8>>,
         key_pem: impl Into<Vec<u8>>,
@@ -67,18 +70,11 @@ impl Certificate {
             .ok_or_else(|| "the file holds no certificate".to_owned())?;
         let (_, parsed) = X509Certificate::from_der(leaf.as_ref())
             .map_err(|error| format!("the certificate does not read: {error}"))?;
-        let uris = uri_sans(&parsed);
-        let [identifier] = uris.as_slice() else {
-            return Err(format!(
-                "the certificate holds {} URI SANs: a credential's certificate holds exactly one, \
-                 the identifier it proves",
-                uris.len()
-            ));
-        };
+        let client_id = client_id_of(&uri_sans(&parsed))?;
         let not_after = u64::try_from(parsed.validity().not_after.timestamp()).unwrap_or(0);
         let proof_key = ProofKey::of_certificate(leaf.as_ref(), &key_pem)?;
         Ok(Self {
-            identifier: (*identifier).to_owned(),
+            client_id,
             x5t: sha256_base64url(leaf.as_ref()),
             chain,
             chain_pem,
@@ -88,9 +84,18 @@ impl Certificate {
         })
     }
 
-    /// The identifier its one URI SAN names: the `client_id` at the token endpoint.
-    pub fn identifier(&self) -> &str {
-        &self.identifier
+    /// The `client_id` at the token endpoint: the Permguard ID its one `permguard://` URI SAN
+    /// names, or an X.509-SVID's SPIFFE ID; none for a certificate an external PKI names by its own
+    /// names, which its Identity Source's rules map.
+    pub fn client_id(&self) -> Option<&str> {
+        self.client_id.as_deref()
+    }
+
+    /// What a message names the certificate by: its `client_id`, else its thumbprint.
+    pub(crate) fn named(&self) -> String {
+        self.client_id
+            .clone()
+            .unwrap_or_else(|| format!("the certificate x5t#S256 {}", self.x5t))
     }
 
     /// The SHA-256 of the certificate in DER, base64url: what `cnf.x5t#S256` names.
@@ -129,6 +134,30 @@ impl Certificate {
         Ok(Arc::new(CertifiedKey::new(self.chain.clone(), signing)))
     }
 }
+
+/// The `client_id` a certificate whose URI SANs are `uris` is asked a token with: its one
+/// `permguard://` URI SAN, the Permguard ID it names; an X.509-SVID's SPIFFE ID, its one URI SAN;
+/// none for a certificate an external PKI names by its own names, a URI or a DNS name the rules of
+/// its Identity Source map. Two Permguard IDs are refused: a credential proves one.
+fn client_id_of(uris: &[&str]) -> Result<Option<String>, String> {
+    let named: Vec<&str> = uris
+        .iter()
+        .copied()
+        .filter(|uri| uri.starts_with(crate::identifier::SCHEME))
+        .collect();
+    match (named.as_slice(), uris) {
+        ([one], _) => Ok(Some((*one).to_owned())),
+        ([], [svid]) if svid.starts_with(SPIFFE_SCHEME) => Ok(Some((*svid).to_owned())),
+        ([], _) => Ok(None),
+        (many, _) => Err(format!(
+            "the certificate names {} Permguard IDs as URI SANs: a credential proves one",
+            many.len()
+        )),
+    }
+}
+
+/// The scheme of a SPIFFE ID.
+const SPIFFE_SCHEME: &str = "spiffe://";
 
 /// The URI SANs of a certificate.
 pub(crate) fn uri_sans<'a>(certificate: &'a X509Certificate<'_>) -> Vec<&'a str> {

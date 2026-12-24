@@ -121,16 +121,27 @@ impl Ca {
         algorithm: &'static SignatureAlgorithm,
         expired: bool,
     ) -> Issued {
+        self.issue_named(dns, uri.as_slice(), algorithm, expired)
+    }
+
+    /// A certificate naming `dns` and `uris` as its SANs.
+    fn issue_named(
+        &self,
+        dns: &[&str],
+        uris: &[&str],
+        algorithm: &'static SignatureAlgorithm,
+        expired: bool,
+    ) -> Issued {
         let mut params = CertificateParams::new(
             dns.iter()
                 .map(|name| (*name).to_owned())
                 .collect::<Vec<_>>(),
         )
         .unwrap();
-        if let Some(uri) = uri {
+        for uri in uris {
             params
                 .subject_alt_names
-                .push(SanType::URI(uri.try_into().unwrap()));
+                .push(SanType::URI((*uri).try_into().unwrap()));
         }
         if expired {
             params.not_before = rcgen::date_time_ymd(2019, 1, 1);
@@ -297,6 +308,9 @@ struct AuthorityState {
     issued: Vec<Value>,
     /// Every client assertion presented, in order.
     assertions: Vec<String>,
+    /// The `client_id` of every certificate's token request, in order: none when the
+    /// certificate's Identity Source's rules map it.
+    client_ids: Vec<Option<String>>,
     /// Every proof refused for its nonce.
     nonce_refusals: usize,
     expires_in: u64,
@@ -397,7 +411,10 @@ async fn token(
             let Some(peer) = peer else {
                 return oauth_error(StatusCode::UNAUTHORIZED, "invalid_client", None);
             };
-            (form["client_id"].clone(), Some(peer))
+            let client_id = form.get("client_id").cloned();
+            state.client_ids.push(client_id.clone());
+            // Without a `client_id`, the lab's source maps the PKI's own names to `orders`.
+            (client_id.unwrap_or_else(|| ORDERS.to_owned()), Some(peer))
         }
     };
     let cnf = match (headers.get("dpop"), certificate) {
@@ -1392,6 +1409,69 @@ async fn certificate_files_are_read_when_made_and_again_when_they_change() {
         );
     }
     let _ = std::fs::remove_dir_all(&files);
+}
+
+/// An external PKI, 5. Exchange it for a token (step 4): a certificate an external PKI names by its
+/// own names, DNS names or a URI of its own, is read and asks its token with no `client_id`, its
+/// source's rules naming it; one with its `permguard://` URI SAN among them sends that Permguard
+/// ID; one naming two Permguard IDs is refused when the credential is made.
+#[tokio::test]
+async fn a_certificate_sends_a_client_id_only_when_it_names_a_permguard_id() {
+    let lab = Lab::start("external-pki", ClientAuth::Required).await;
+    let cases: [(&[&str], &[&str], Option<&str>); 4] = [
+        (&["orders.apps.acme.internal"], &[], None),
+        (&[], &["https://id.acme.internal/app/orders"], None),
+        (
+            &["orders.acme.com"],
+            &["https://id.acme.internal/app/orders", ORDERS],
+            Some(ORDERS),
+        ),
+        (&[], &[ORDERS], Some(ORDERS)),
+    ];
+    for (stem, (dns, uris, client_id)) in cases.into_iter().enumerate() {
+        let issued = lab
+            .ca
+            .issue_named(dns, uris, &rcgen::PKCS_ECDSA_P256_SHA256, false);
+        let (certificate, key) = (
+            lab.files.join(format!("{stem}.pem")),
+            lab.files.join(format!("{stem}.key")),
+        );
+        std::fs::write(&certificate, &issued.pem).unwrap();
+        write_private(&key, issued.key.as_bytes());
+        let credential = credential::from_files(certificate, key, None).unwrap();
+        let shown = credential.certificate().await.unwrap().unwrap();
+        assert_eq!(shown.client_id(), client_id, "{dns:?} {uris:?}");
+        let client = lab.client(&lab.http, credential);
+        assert!(client.evaluate(&ask()).await.unwrap().decision);
+        let sent = lab.authority.lock().unwrap().client_ids.clone();
+        assert_eq!(
+            sent.last().cloned().flatten().as_deref(),
+            client_id,
+            "{dns:?} {uris:?}"
+        );
+        assert_eq!(sent.len(), stem + 1, "one token request per certificate");
+    }
+    let two = lab.ca.issue_named(
+        &[],
+        &[
+            ORDERS,
+            "permguard://acme.com/global/eu-west-1/application/invoices",
+        ],
+        &rcgen::PKCS_ECDSA_P256_SHA256,
+        false,
+    );
+    let (certificate, key) = (lab.files.join("two.pem"), lab.files.join("two.key"));
+    std::fs::write(&certificate, &two.pem).unwrap();
+    write_private(&key, two.key.as_bytes());
+    let Err(Error::Credential(why)) = credential::from_files(&certificate, &key, None) else {
+        panic!("a certificate naming two Permguard IDs is refused");
+    };
+    assert!(why.contains("2 Permguard IDs"), "{why}");
+    let Err(Error::Credential(why)) = Certificate::from_pem(two.pem.clone(), two.key.clone())
+    else {
+        panic!("a certificate given with a token naming two Permguard IDs is refused");
+    };
+    assert!(why.contains("2 Permguard IDs"), "{why}");
 }
 
 /// A token that is not what was asked, for another Plane or from another issuer than the one the

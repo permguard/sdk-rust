@@ -194,7 +194,8 @@ impl std::fmt::Debug for Token {
 
 /// A certificate and its private key, the certificate's intermediates from `chain` when they are
 /// in a file of their own: read now, so a missing or wrong file is refused here, and again whenever
-/// they change. Its one URI SAN is the identifier it proves.
+/// they change. Its one `permguard://` URI SAN, when it has one, is the Permguard ID it proves; a
+/// certificate an external PKI names by its own names has none, and its source's rules map it.
 pub fn from_files(
     certificate: impl Into<PathBuf>,
     key: impl Into<PathBuf>,

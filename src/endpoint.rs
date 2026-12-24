@@ -7,8 +7,12 @@
 //!
 //! | Exchange               | Client authentication                                                  | Token                                                |
 //! | ---------------------- | ---------------------------------------------------------------------- | ---------------------------------------------------- |
-//! | `exchange_certificate` | `tls_client_auth`: the certificate shown, `client_id` its one URI SAN  | `cnf.x5t#S256`; with a DPoP proof, `cnf.jkt`, `DPoP` |
+//! | `exchange_certificate` | `tls_client_auth`: the certificate shown, `client_id` its Permguard ID | `cnf.x5t#S256`; with a DPoP proof, `cnf.jkt`, `DPoP` |
 //! | `exchange_assertion`   | `private_key_jwt`: the JWT as a client assertion, no certificate shown | `cnf.jkt`, `DPoP`, always with a proof               |
+//!
+//! A certificate's `client_id` is the Permguard ID its one `permguard://` URI SAN names, or an
+//! SVID's SPIFFE ID; a certificate an external PKI names by its own names sends none, and its
+//! Identity Source's rules map it (`req1-iam-community.md` 5. Exchange it for a token, step 4).
 //!
 //! The Authority Plane's address and the `iss` of its tokens are read in the Platform Plane's
 //! document at `PERMGUARD_PLATFORM_ENDPOINT`, again every `platform.refresh`; while it cannot be
@@ -269,8 +273,9 @@ impl TokenEndpoint {
     }
 
     /// A token for the certificate shown (RFC 8705, `tls_client_auth`): asked over a connection
-    /// that shows it, `client_id` its one URI SAN; bound to it, or with a DPoP proof to the proof
-    /// key, as the binding asks.
+    /// that shows it, `client_id` its Permguard ID or SPIFFE ID when it names one, none when its
+    /// Identity Source's rules map it; bound to it, or with a DPoP proof to the proof key, as the
+    /// binding asks.
     pub async fn exchange_certificate(&self) -> Result<Token, Error> {
         let certificate = self.certificate.as_deref().ok_or_else(|| {
             Error::Credential(
@@ -281,7 +286,10 @@ impl TokenEndpoint {
         if certificate.not_after() <= now() {
             return Err(crate::auth::certificate_expired(certificate));
         }
-        let form = vec![("client_id", certificate.identifier().to_owned())];
+        let form = certificate
+            .client_id()
+            .map(|client_id| vec![("client_id", client_id.to_owned())])
+            .unwrap_or_default();
         self.exchange(form, Some(certificate)).await
     }
 

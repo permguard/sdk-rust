@@ -261,12 +261,16 @@ The client connects to every Plane itself and reads no proxy from the environmen
 
 How a token is asked and travels depends on the data plane's listener, which the client learns from its TLS handshake:
 
-| Credential                       | At the token endpoint                                             | Listener in TLS                                          | Listener in mTLS                                |
-| -------------------------------- | ----------------------------------------------------------------- | -------------------------------------------------------- | ----------------------------------------------- |
-| Certificate, SVID                | `tls_client_auth`, the certificate shown, `client_id` its URI SAN | a token bound to its key (`cnf.jkt`), with a DPoP proof  | a token bound to it (`cnf.x5t#S256`), beside it |
-| JWT                              | `private_key_jwt`, the JWT a client assertion with a DPoP proof   | a token bound to the credential's key, with a DPoP proof | refused: `tls_client_certificate_required`      |
-| Token given with its key         | none                                                              | itself, with proofs of its key                           | refused: `tls_client_certificate_required`      |
-| Token given with its certificate | none                                                              | refused, `usage`: it reaches mTLS listeners only         | itself, beside its certificate                  |
+| Credential                       | At the token endpoint                                                   | Listener in TLS                                          | Listener in mTLS                                |
+| -------------------------------- | ----------------------------------------------------------------------- | -------------------------------------------------------- | ----------------------------------------------- |
+| Certificate, SVID                | `tls_client_auth`, the certificate shown, `client_id` when it names one | a token bound to its key (`cnf.jkt`), with a DPoP proof  | a token bound to it (`cnf.x5t#S256`), beside it |
+| JWT                              | `private_key_jwt`, the JWT a client assertion with a DPoP proof         | a token bound to the credential's key, with a DPoP proof | refused: `tls_client_certificate_required`      |
+| Token given with its key         | none                                                                    | itself, with proofs of its key                           | refused: `tls_client_certificate_required`      |
+| Token given with its certificate | none                                                                    | refused, `usage`: it reaches mTLS listeners only         | itself, beside its certificate                  |
+
+A certificate's `client_id` is the Permguard ID its one `permguard://` URI SAN names, and an SVID's its SPIFFE ID.
+A certificate an external PKI names by its own names alone, DNS names or a URI of its own, carries no Permguard ID: it is sent without a `client_id`, and its Identity Source's mapping rules name it at the Authority Plane.
+A certificate naming two Permguard IDs is refused when the credential is made: a credential proves one.
 
 Every token is bound to a key: none is sent without `cnf`, and the client checks every token its credential gives is bound as it asked before it sends it.
 A certificate or an SVID is always offered on the wire.
