@@ -153,7 +153,7 @@ fn url_of(public_url: &str, path: &str) -> String {
         let endpoint = public_url.replacen("https://", "grpcs://", 1);
         crate::client::call_url(endpoint.trim_end_matches('/'), path).unwrap()
     } else if path == "/authority/v1/token" {
-        crate::auth::token_url(&crate::auth::https_base("the vector", public_url).unwrap())
+        crate::endpoint::token_url(&crate::endpoint::https_base("the vector", public_url).unwrap())
     } else {
         crate::client::call_url(public_url, path).unwrap()
     }

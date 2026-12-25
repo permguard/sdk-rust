@@ -2,12 +2,13 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! Against a real Permguard: `scripts/e2e-server.sh` starts it from the source `PERMGUARD_CONTRACT`
-//! pins, its Data Plane listening in mTLS (`client_auth: attestation`) or in TLS, and serves a
-//! ledger `e2e/policies` that permits `User:alice` to `read`. The client signs in with the
-//! development `developer` certificate, asks its token at the Authority Plane the Platform Plane
-//! names, and sends it as the listener's profile asks: `cnf.x5t#S256` beside the certificate on
-//! mTLS, `cnf.jkt` with a DPoP proof on TLS. It expects the Data Plane's certificate, its
-//! attestation, to name its identifier. Run with `cargo test --test e2e -- --ignored`.
+//! pins, its Data Plane listening in mTLS (`client_auth: credential`) or in TLS, and
+//! `scripts/e2e-ledger.sh` serves a ledger `e2e/policies` that permits `User:alice` to `read`. The
+//! client proves itself with the development `developer` certificate, which the Identity Source
+//! `local` vouches for, asks its token at the Authority Plane the Platform Plane names, and sends it
+//! as the listener's profile asks: `cnf.x5t#S256` beside the certificate on mTLS, `cnf.jkt` with a
+//! DPoP proof on TLS. It expects the Data Plane's certificate, its credential, to name its
+//! identifier. Run with `cargo test --test e2e -- --ignored`.
 //!
 //! | Variable       | What it names                                            |
 //! | -------------- | -------------------------------------------------------- |
@@ -18,9 +19,10 @@
 //! | `E2E_TLS`      | The volume's `tls/` directory: `ca.pem`, `developer.pem`, `developer.key` |
 //! | `E2E_LISTENER` | `mtls` or `tls`: how the Data Plane's listener authenticates its callers |
 
-use permguard::{
-    Action, Client, ClientOptions, Credentials, Entity, Error, EvaluateRequest, Evaluation,
-};
+use std::sync::Arc;
+
+use permguard::credential::{self, Credential};
+use permguard::{Action, Client, ClientOptions, Entity, Error, EvaluateRequest, Evaluation};
 
 fn variable(name: &str) -> String {
     std::env::var(name)
@@ -36,23 +38,25 @@ fn options() -> ClientOptions {
 
 /// A client of the Data Plane: with a credential, one that also expects the Data Plane's
 /// certificate to name its identifier.
-fn client(endpoint: &str, credentials: Option<Credentials>) -> Client {
+fn client(endpoint: &str, credential: Option<Arc<dyn Credential>>) -> Client {
     let mut options = options();
-    if let Some(credentials) = credentials {
+    if let Some(credential) = credential {
         options = options
             .with_resource(variable("E2E_RESOURCE"))
-            .with_credentials(credentials)
+            .with_credential(credential)
             .with_expect_identifier();
     }
     Client::with_options(endpoint, options).unwrap()
 }
 
-fn developer() -> Credentials {
+fn developer() -> Arc<dyn Credential> {
     let tls = variable("E2E_TLS");
-    Credentials::from_files(
+    credential::from_files(
         format!("{tls}/developer.pem"),
         format!("{tls}/developer.key"),
+        None,
     )
+    .expect("the developer's certificate and key are read")
 }
 
 fn ask(id: &str) -> EvaluateRequest {
@@ -183,11 +187,56 @@ async fn another_data_plane_is_refused() {
             &endpoint,
             options()
                 .with_resource(&other)
-                .with_credentials(developer())
+                .with_credential(developer())
                 .with_expect_identifier(),
         )
         .unwrap();
         let code = refusal_code(client.evaluate(&ask("alice")).await.unwrap_err());
         assert_eq!(code, "identity_mismatch", "{endpoint}");
     }
+}
+
+/// A JWT of an issuer no `oidc` source of this Permguard names: toward an mTLS listener the client
+/// refuses before anything is sent, it has no certificate to show; toward a TLS one the Authority
+/// Plane refuses the client assertion, `invalid_client`, naming no source (SEC-063).
+#[tokio::test]
+#[ignore = "needs the Permguard scripts/e2e-server.sh starts"]
+async fn a_jwt_of_an_unknown_issuer_is_refused() {
+    use base64::Engine as _;
+    let encode = |value: serde_json::Value| {
+        base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(value.to_string())
+    };
+    let directory = std::env::temp_dir().join(format!("permguard-e2e-jwt-{}", std::process::id()));
+    std::fs::create_dir_all(&directory).unwrap();
+    let file = directory.join("e2e.jwt");
+    let jwt = format!(
+        "{}.{}.c2lnbmF0dXJl",
+        encode(serde_json::json!({ "alg": "ES256", "kid": "k1", "typ": "JWT" })),
+        encode(serde_json::json!({
+            "iss": "https://unknown-issuer.invalid", "aud": "permguard", "sub": "e2e",
+            "jti": format!("e2e-{}", std::process::id()), "exp": 4_000_000_000_u64,
+        }))
+    );
+    std::fs::write(&file, jwt).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
+    let expected = if variable("E2E_LISTENER") == "mtls" {
+        "tls_client_certificate_required"
+    } else {
+        "invalid_client"
+    };
+    for endpoint in [variable("E2E_HTTP"), variable("E2E_GRPC")] {
+        let jwt = credential::from_jwt_file(&file).unwrap();
+        let code = refusal_code(
+            client(&endpoint, Some(jwt))
+                .evaluate(&ask("alice"))
+                .await
+                .unwrap_err(),
+        );
+        assert_eq!(code, expected, "{endpoint}");
+    }
+    let _ = std::fs::remove_dir_all(&directory);
 }

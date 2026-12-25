@@ -46,6 +46,9 @@ impl Refusal {
     pub const INVALID_ARGUMENT: &'static str = "invalid_argument";
     /// A text that is not a selector in its native form.
     pub const INVALID_SELECTOR: &'static str = "invalid_selector";
+    /// A client configured or called wrongly, refused before anything is sent: a credential that
+    /// cannot reach the listener, or a certificate that has expired (`client.USAGE`).
+    pub const USAGE: &'static str = "usage";
     /// A listener asks for a client certificate, and the credential has none to show.
     pub const TLS_CLIENT_CERTIFICATE_REQUIRED: &'static str = "tls_client_certificate_required";
     /// A server whose certificate names another identifier than the one the client expects.
@@ -77,6 +80,12 @@ impl Refusal {
             error_class: Self::VALIDATION.to_owned(),
             ..Self::client_failure(code, message)
         }
+    }
+
+    /// A call the client refuses before sending it, the caller's to fix: class `validation`,
+    /// `usage`.
+    pub(crate) fn usage(message: String) -> Self {
+        Self::validation(Self::USAGE, message)
     }
 
     pub(crate) fn unauthenticated(message: String) -> Self {

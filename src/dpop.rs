@@ -1,14 +1,14 @@
 // Copyright (c) 2022 Nitro Agility S.r.l.
 // SPDX-License-Identifier: Apache-2.0
 
-//! DPoP on the client's side (RFC 9449): the proof a client signs with its key for every request
-//! to a TLS listener, and for `/token` when it asks a token bound to that key.
+//! DPoP on the client's side (RFC 9449): the proof a client signs with its credential's proof key
+//! for every request to a TLS listener, and for `/token` when it asks a token bound to that key.
 //!
 //! | Member       | Value                                                                            |
 //! | ------------ | -------------------------------------------------------------------------------- |
 //! | `typ`        | `dpop+jwt`                                                                       |
 //! | `alg`        | `ES256`, `ES384`, `EdDSA` or `PS256`, the key's                                  |
-//! | `jwk`        | The public half of the key, the one the certificate carries                      |
+//! | `jwk`        | The public half of the key                                                       |
 //! | `htm`        | The request's method; `POST` on gRPC                                             |
 //! | `htu`        | The URL called, without query; on gRPC `https://<host>:<port>/<service>/<method>` |
 //! | `iat`, `jti` | Now, and 128 random bits                                                         |
@@ -18,21 +18,22 @@
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use ring::rand::{SecureRandom as _, SystemRandom};
+use ring::rsa::PublicKeyComponents;
 use ring::signature::{self, EcdsaKeyPair, Ed25519KeyPair, KeyPair as _, RsaKeyPair};
 use rustls::pki_types::PrivateKeyDer;
 use rustls::pki_types::pem::PemObject as _;
 use serde_json::{Value, json};
 use x509_parser::prelude::{FromDer as _, X509Certificate};
 
+use crate::error::Error;
+
 /// The `typ` of a proof (RFC 9449, section 4.2).
 const PROOF_TYPE: &str = "dpop+jwt";
 
-/// The OID of an Ed25519 public key (RFC 8410).
-const ED25519: &str = "1.3.101.112";
-
-/// The key a proof is signed with: an attestation's private key, checked against its certificate,
-/// or a key the client generated for an access key's tokens.
-pub(crate) struct ProofKey {
+/// The key DPoP proofs are signed with (RFC 9449): a certificate's own key, a key a credential makes
+/// in memory, or the key a token given is bound to. Its thumbprint is what `cnf.jkt` names. Nothing
+/// prints it: `Debug` shows its algorithm and thumbprint only.
+pub struct ProofKey {
     alg: &'static str,
     signer: Signer,
     jwk: Value,
@@ -55,41 +56,72 @@ impl std::fmt::Debug for ProofKey {
 }
 
 impl ProofKey {
-    /// The key of `key_pem` (PKCS#8, or PKCS#1 for RSA), refused unless it is the key of the
-    /// certificate `certificate_der`: `cnf.jkt` then names the key the certificate names.
+    /// A new EC P-256 key, kept in memory only.
+    pub fn generate() -> Result<Self, Error> {
+        let random = SystemRandom::new();
+        let pkcs8 =
+            EcdsaKeyPair::generate_pkcs8(&signature::ECDSA_P256_SHA256_FIXED_SIGNING, &random)
+                .map_err(|_| {
+                    Error::Credential("the system's random source refused a key".to_owned())
+                })?;
+        let pair = EcdsaKeyPair::from_pkcs8(
+            &signature::ECDSA_P256_SHA256_FIXED_SIGNING,
+            pkcs8.as_ref(),
+            &random,
+        )
+        .map_err(|_| Error::Credential("the key generated does not read".to_owned()))?;
+        let jwk = point_jwk(pair.public_key().as_ref(), "P-256", 32);
+        Self::of(("ES256", Signer::Ecdsa(pair), jwk)).map_err(Error::Credential)
+    }
+
+    /// The private key `key_pem` holds, PKCS#8 (EC P-256 or P-384, Ed25519, RSA) or PKCS#1 (RSA):
+    /// the key a token given is bound to by its `cnf.jkt`.
+    pub fn from_pem(key_pem: &[u8]) -> Result<Self, Error> {
+        Self::read(key_pem)
+            .map(|(key, _)| key)
+            .map_err(Error::Credential)
+    }
+
+    /// The key of `key_pem`, refused unless it is the key of the certificate `certificate_der`:
+    /// `cnf.jkt` then names the key the certificate names.
     pub(crate) fn of_certificate(certificate_der: &[u8], key_pem: &[u8]) -> Result<Self, String> {
         let (_, certificate) = X509Certificate::from_der(certificate_der)
             .map_err(|error| format!("the certificate does not read: {error}"))?;
-        let spki = certificate.public_key();
-        let public = spki.subject_public_key.data.as_ref();
+        let (key, public) = Self::read(key_pem)?;
+        if public != certificate.public_key().subject_public_key.data.as_ref() {
+            return Err("the key is not the key of its certificate".to_owned());
+        }
+        Ok(key)
+    }
+
+    /// The key of `key_pem`, and its public key as a certificate's `subjectPublicKey` holds it.
+    fn read(key_pem: &[u8]) -> Result<(Self, Vec<u8>), String> {
         let random = SystemRandom::new();
         let key = PrivateKeyDer::from_pem_slice(key_pem)
             .map_err(|_| "the key is not a PEM private key".to_owned())?;
-        let (alg, signer, jwk) = match &key {
+        let (alg, signer, jwk, public) = match &key {
             PrivateKeyDer::Pkcs8(pkcs8) => {
                 let der = pkcs8.secret_pkcs8_der();
-                if spki.algorithm.algorithm.to_id_string() == ED25519 {
-                    let pair = Ed25519KeyPair::from_pkcs8_maybe_unchecked(der)
-                        .map_err(|error| format!("the Ed25519 key does not read: {error}"))?;
-                    if pair.public_key().as_ref() != public {
-                        return Err("the key is not the key of its certificate".to_owned());
-                    }
-                    let jwk = json!({ "kty": "OKP", "crv": "Ed25519", "x": URL_SAFE_NO_PAD.encode(public) });
-                    ("EdDSA", Signer::Ed25519(pair), jwk)
+                if let Ok(pair) = Ed25519KeyPair::from_pkcs8_maybe_unchecked(der) {
+                    let public = pair.public_key().as_ref().to_vec();
+                    let jwk = json!({ "kty": "OKP", "crv": "Ed25519", "x": URL_SAFE_NO_PAD.encode(&public) });
+                    ("EdDSA", Signer::Ed25519(pair), jwk, public)
                 } else if let Ok(pair) = EcdsaKeyPair::from_pkcs8(
                     &signature::ECDSA_P256_SHA256_FIXED_SIGNING,
                     der,
                     &random,
                 ) {
-                    let pair = same_point(pair, public)?;
-                    ("ES256", Signer::Ecdsa(pair), point_jwk(public, "P-256", 32))
+                    let public = pair.public_key().as_ref().to_vec();
+                    let jwk = point_jwk(&public, "P-256", 32);
+                    ("ES256", Signer::Ecdsa(pair), jwk, public)
                 } else if let Ok(pair) = EcdsaKeyPair::from_pkcs8(
                     &signature::ECDSA_P384_SHA384_FIXED_SIGNING,
                     der,
                     &random,
                 ) {
-                    let pair = same_point(pair, public)?;
-                    ("ES384", Signer::Ecdsa(pair), point_jwk(public, "P-384", 48))
+                    let public = pair.public_key().as_ref().to_vec();
+                    let jwk = point_jwk(&public, "P-384", 48);
+                    ("ES384", Signer::Ecdsa(pair), jwk, public)
                 } else {
                     let pair = RsaKeyPair::from_pkcs8(der).map_err(|error| {
                         format!(
@@ -97,14 +129,11 @@ impl ProofKey {
                              or RSA): {error}"
                         )
                     })?;
-                    rsa(pair, &certificate)?
+                    rsa(pair)
                 }
             }
-            PrivateKeyDer::Pkcs1(pkcs1) => {
-                let pair = RsaKeyPair::from_der(pkcs1.secret_pkcs1_der())
-                    .map_err(|error| format!("the RSA key does not read: {error}"))?;
-                rsa(pair, &certificate)?
-            }
+            PrivateKeyDer::Pkcs1(pkcs1) => rsa(RsaKeyPair::from_der(pkcs1.secret_pkcs1_der())
+                .map_err(|error| format!("the RSA key does not read: {error}"))?),
             _ => {
                 return Err(
                     "the key is a SEC1 key: write it as PKCS#8 (`openssl pkcs8 -topk8 \
@@ -113,6 +142,10 @@ impl ProofKey {
                 );
             }
         };
+        Ok((Self::of((alg, signer, jwk))?, public))
+    }
+
+    fn of((alg, signer, jwk): (&'static str, Signer, Value)) -> Result<Self, String> {
         let jkt = thumbprint(&jwk).ok_or_else(|| "the key has no thumbprint".to_owned())?;
         Ok(Self {
             alg,
@@ -122,31 +155,8 @@ impl ProofKey {
         })
     }
 
-    /// A new EC P-256 key, kept in memory only: what binds an access key's tokens when the
-    /// Authority Plane requires a bound token.
-    pub(crate) fn generate() -> Result<Self, String> {
-        let random = SystemRandom::new();
-        let pkcs8 =
-            EcdsaKeyPair::generate_pkcs8(&signature::ECDSA_P256_SHA256_FIXED_SIGNING, &random)
-                .map_err(|_| "the system's random source refused a key".to_owned())?;
-        let pair = EcdsaKeyPair::from_pkcs8(
-            &signature::ECDSA_P256_SHA256_FIXED_SIGNING,
-            pkcs8.as_ref(),
-            &random,
-        )
-        .map_err(|_| "the key generated does not read".to_owned())?;
-        let jwk = point_jwk(pair.public_key().as_ref(), "P-256", 32);
-        let jkt = thumbprint(&jwk).ok_or_else(|| "the key has no thumbprint".to_owned())?;
-        Ok(Self {
-            alg: "ES256",
-            signer: Signer::Ecdsa(pair),
-            jwk,
-            jkt,
-        })
-    }
-
     /// The RFC 7638 thumbprint of the public key: what `cnf.jkt` names.
-    pub(crate) fn jkt(&self) -> &str {
+    pub fn jkt(&self) -> &str {
         &self.jkt
     }
 
@@ -284,13 +294,6 @@ pub(crate) fn sha256_base64url(bytes: &[u8]) -> String {
     URL_SAFE_NO_PAD.encode(ring::digest::digest(&ring::digest::SHA256, bytes))
 }
 
-fn same_point(pair: EcdsaKeyPair, public: &[u8]) -> Result<EcdsaKeyPair, String> {
-    if pair.public_key().as_ref() != public {
-        return Err("the key is not the key of its certificate".to_owned());
-    }
-    Ok(pair)
-}
-
 fn point_jwk(point: &[u8], curve: &str, size: usize) -> Value {
     json!({
         "kty": "EC", "crv": curve,
@@ -299,17 +302,9 @@ fn point_jwk(point: &[u8], curve: &str, size: usize) -> Value {
     })
 }
 
-fn rsa(
-    pair: RsaKeyPair,
-    certificate: &X509Certificate<'_>,
-) -> Result<(&'static str, Signer, Value), String> {
-    let spki = certificate.public_key();
-    if pair.public().as_ref() != spki.subject_public_key.data.as_ref() {
-        return Err("the RSA key is not the key of its certificate".to_owned());
-    }
-    let Ok(x509_parser::public_key::PublicKey::RSA(public)) = spki.parsed() else {
-        return Err("the certificate's RSA key does not read".to_owned());
-    };
+/// An RSA key, its JWK written from its public key's modulus and exponent.
+fn rsa(pair: RsaKeyPair) -> (&'static str, Signer, Value, Vec<u8>) {
+    let components = PublicKeyComponents::<Vec<u8>>::from(pair.public());
     let unsigned = |bytes: &[u8]| {
         let first = bytes
             .iter()
@@ -317,9 +312,9 @@ fn rsa(
             .unwrap_or(bytes.len());
         URL_SAFE_NO_PAD.encode(&bytes[first..])
     };
-    let jwk =
-        json!({ "kty": "RSA", "n": unsigned(public.modulus), "e": unsigned(public.exponent) });
-    Ok(("PS256", Signer::Rsa(pair), jwk))
+    let jwk = json!({ "kty": "RSA", "n": unsigned(&components.n), "e": unsigned(&components.e) });
+    let public = pair.public().as_ref().to_vec();
+    ("PS256", Signer::Rsa(pair), jwk, public)
 }
 
 #[cfg(test)]

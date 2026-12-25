@@ -1,138 +1,71 @@
 // Copyright (c) 2022 Nitro Agility S.r.l.
 // SPDX-License-Identifier: Apache-2.0
 
-//! The tokens a client sends: asked at the Authority Plane the Platform Plane names, for the one
-//! Plane the caller names (`resource`), held while they serve and asked again when a third of
-//! their lifetime is left, always by presenting the credential again.
+//! The tokens a client sends toward the one Plane the caller names (`resource`): asked of its
+//! credential, held while they serve and asked again when a third of their lifetime is left.
 //!
-//! | Credential  | Listener | Token                                                  | Sent as                            |
-//! | ----------- | -------- | ------------------------------------------------------ | ---------------------------------- |
-//! | Access key  | TLS      | A bearer, no `cnf`; bound to a key of the client's own when the Authority Plane requires it | `Authorization: Bearer`, or `DPoP` with a proof |
-//! | Attestation | TLS      | `token_type` `DPoP`, `cnf.jkt`, a proof at `/token`    | `Authorization: DPoP` and `DPoP`   |
-//! | Attestation | mTLS     | `cnf.x5t#S256`, the certificate at `/token`            | `Authorization: Bearer`, the same certificate |
-//! | Token       | TLS      | The caller's, never renewed                            | `Authorization: Bearer`            |
+//! | Listener | The credential is asked                                 | Sent as                                         |
+//! | -------- | ------------------------------------------------------- | ----------------------------------------------- |
+//! | mTLS     | Its certificate, shown; a token bound to it, `x5t#S256` | `Authorization: Bearer`, beside the certificate |
+//! | TLS      | Its proof key; a token bound to it, `jkt`               | `Authorization: DPoP` and a `DPoP` proof        |
 //!
-//! An access key or a given token never reaches a listener that asks for a client certificate:
-//! its holder has none to show. A token is held only when it is what was asked: an access token
-//! of the profile asked, bound as asked, for the destination asked, from the issuer the Platform
-//! Plane publishes. None outlives its attestation's `notAfter`, and none is asked with an expired
-//! one. Nothing here prints a token, a key or a secret.
+//! A credential that shows no certificate never reaches a listener that asks for one: the client
+//! refuses before sending anything. Tokens are held by binding, by the certificate shown and by the
+//! thumbprint of the proof key, so a token is never sent on a listener of another profile, beside a
+//! certificate it does not name, or with proofs of a key it is not bound to. A token is held only when it is bound as asked and has not
+//! expired; none outlives the certificate shown, none is asked with an expired one, and while the
+//! Authority Plane is unavailable (a refusal of class `unavailable`) the one held serves until it
+//! ends; any other failure, a refusal above all, drops it. Nothing here prints a token.
 
 use std::collections::HashMap;
-use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use base64::Engine as _;
-use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
-use serde::Deserialize;
-use serde_json::Value;
 use tokio::sync::Mutex;
-use zeroize::Zeroizing;
 
-use crate::credentials::{AccessKey, Attested, Credential, Credentials};
-use crate::dpop::ProofKey;
+use crate::credential::{
+    Binding, Certificate, Credential, ProofKey, Token, TokenEndpoint, TokenRequest, TokenType,
+};
+use crate::endpoint::{Authority, PLATFORM_ENDPOINT};
 use crate::error::{Error, Refusal};
 use crate::identifier::{Identifier, Kind};
 use crate::tls::{Listener, Roots};
 
-/// The Platform Plane's discovery document.
-const PLATFORM_PATH: &str = "/.well-known/permguard-platform";
-/// The Authority Plane's token endpoint.
-const TOKEN_PATH: &str = "/authority/v1/token";
-/// How often the Platform Plane's document is read again (`platform.refresh`).
-const PLATFORM_REFRESH: Duration = Duration::from_secs(300);
-/// The variable naming the Platform Plane's address.
-pub const PLATFORM_ENDPOINT: &str = "PERMGUARD_PLATFORM_ENDPOINT";
-
-/// A token's profile: exactly one, never combined.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-enum Profile {
-    /// No `cnf`, on TLS: an access key's.
-    Bearer,
-    /// Bound to a key by `cnf.jkt`, sent with a DPoP proof, on TLS.
-    Dpop,
-    /// Bound to the certificate by `cnf.x5t#S256`, sent beside it, on mTLS.
-    Certificate,
-}
-
-/// A token, its profile, and when it stops serving.
-#[derive(Clone)]
-struct Issued {
-    token: Zeroizing<String>,
-    profile: Profile,
-    expires_at: u64,
-    /// How long before `expires_at` it is asked again: a third of its lifetime.
+/// A token held, and how long before its end it is asked again: a third of its lifetime.
+struct Held {
+    token: Token,
     ahead: u64,
 }
 
-impl Issued {
+impl Held {
     fn serves(&self, now: u64) -> bool {
-        self.expires_at > now.saturating_add(self.ahead)
+        self.token.expires_at() > now.saturating_add(self.ahead)
     }
 
     fn valid(&self, now: u64) -> bool {
-        self.expires_at > now
+        self.token.expires_at() > now
     }
 }
 
-/// The Authority Plane the Platform Plane names: where it answers, and the `iss` of its tokens.
-#[derive(Clone)]
-struct AuthorityPlane {
-    url: String,
-    issuer: String,
-    read_at: u64,
-}
+/// What a token is held under: its binding, the `x5t#S256` of the certificate shown, and the `jkt`
+/// of the proof key toward a TLS listener.
+type HeldKey = (Binding, Option<String>, Option<String>);
 
 /// What a client's credential sends, toward one Plane.
 pub(crate) struct Auth {
-    credential: Credential,
+    credential: Arc<dyn Credential>,
     resource: Identifier,
-    platform: Option<String>,
-    roots: Roots,
-    timeout: Duration,
-    state: Mutex<State>,
-}
-
-#[derive(Default)]
-struct State {
-    attested: Option<Arc<Attested>>,
-    authority: Option<AuthorityPlane>,
-    tokens: HashMap<(Profile, String), Issued>,
-    /// The key an access key's tokens are bound to, once the Authority Plane asked for one:
-    /// generated by the client, kept in memory for its life.
-    bound: Option<Arc<ProofKey>>,
-    /// The token endpoint's last `DPoP-Nonce`.
-    nonce: Option<String>,
-}
-
-#[derive(Deserialize)]
-struct Platform {
-    version: u64,
-    org: String,
-    partition: String,
-    authority: PlatformAuthority,
-}
-
-#[derive(Deserialize)]
-struct PlatformAuthority {
-    identifier: String,
-    url: String,
-    issuer: String,
-}
-
-#[derive(Deserialize)]
-struct TokenAnswer {
-    access_token: String,
-    token_type: String,
-    expires_in: u64,
+    authority: Arc<Authority>,
+    /// By binding, the certificate shown and the thumbprint of the key it is bound to, so a
+    /// certificate or a proof key that changes never meets a token of the one before.
+    tokens: Mutex<HashMap<HeldKey, Held>>,
 }
 
 impl std::fmt::Debug for Auth {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Auth")
+            .field("credential", &self.credential)
             .field("resource", &self.resource.to_string())
-            .field("platform", &self.platform)
             .finish_non_exhaustive()
     }
 }
@@ -143,11 +76,52 @@ pub(crate) fn now() -> u64 {
         .map_or(0, |elapsed| elapsed.as_secs())
 }
 
+/// `seconds` since the epoch as RFC 3339 in UTC, to the second: how a refusal names a time.
+pub(crate) fn utc(seconds: u64) -> String {
+    let days = i64::try_from(seconds / 86_400).unwrap_or(i64::MAX / 2);
+    let of_day = seconds % 86_400;
+    // Howard Hinnant's civil_from_days: the proleptic Gregorian date of a day since 1970-01-01.
+    let shifted = days + 719_468;
+    let era = shifted.div_euclid(146_097);
+    let of_era = shifted.rem_euclid(146_097);
+    let year_of_era = (of_era - of_era / 1_460 + of_era / 36_524 - of_era / 146_096) / 365;
+    let of_year = of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
+    let shifted_month = (5 * of_year + 2) / 153;
+    let day = of_year - (153 * shifted_month + 2) / 5 + 1;
+    let month = if shifted_month < 10 {
+        shifted_month + 3
+    } else {
+        shifted_month - 9
+    };
+    let year = year_of_era + era * 400 + i64::from(month <= 2);
+    format!(
+        "{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}Z",
+        of_day / 3_600,
+        of_day % 3_600 / 60,
+        of_day % 60
+    )
+}
+
+/// The refusal of a token asked with a certificate that has expired: the caller's to renew.
+pub(crate) fn certificate_expired(certificate: &Certificate) -> Error {
+    Error::Refusal(Refusal::usage(format!(
+        "the certificate of {} expired at {}: no new token is asked with it; renew the certificate",
+        certificate.named(),
+        utc(certificate.not_after())
+    )))
+}
+
+/// Whether `error` says the Authority Plane, or the Platform Plane that names it, could not answer:
+/// a refusal of class `unavailable`, while the token held serves until it ends.
+fn unavailable(error: &Error) -> bool {
+    matches!(error, Error::Refusal(refusal) if refusal.error_class == Refusal::UNAVAILABLE)
+}
+
 impl Auth {
-    /// The credential's requests toward the Data Plane `resource`, its tokens asked at the
-    /// Authority Plane the Platform Plane at `platform` names.
+    /// The credential's requests toward the Data Plane `resource`, the tokens it exchanges asked
+    /// at the Authority Plane the Platform Plane at `platform` names.
     pub(crate) fn new(
-        credentials: Credentials,
+        credential: Arc<dyn Credential>,
         resource: &str,
         platform: Option<String>,
         roots: Roots,
@@ -161,556 +135,164 @@ impl Auth {
                 resource.kind()
             )));
         }
-        let credential = credentials.0;
-        let platform = match &credential {
-            Credential::Token(token) => {
-                check_given_token(token, &resource)?;
-                None
-            }
-            _ => {
-                let platform = platform
-                    .or_else(|| std::env::var(PLATFORM_ENDPOINT).ok())
-                    .filter(|platform| !platform.is_empty())
-                    .ok_or_else(|| {
-                        Error::InvalidOption(format!(
-                            "a credential asks its tokens at the Authority Plane the Platform \
-                             Plane names: set {PLATFORM_ENDPOINT} or the platform endpoint option"
-                        ))
-                    })?;
-                Some(https_base("the platform endpoint", &platform)?)
-            }
-        };
+        let platform = platform
+            .or_else(|| std::env::var(PLATFORM_ENDPOINT).ok())
+            .filter(|platform| !platform.is_empty());
         Ok(Self {
             credential,
             resource,
-            platform,
-            roots,
-            timeout,
-            state: Mutex::new(State::default()),
+            authority: Arc::new(Authority::new(platform, roots, timeout)?),
+            tokens: Mutex::new(HashMap::new()),
         })
     }
 
-    /// The attestation as its source holds it now, re-read: the one a connection shows and a
-    /// token is bound to. `None` for an access key or a given token. A source that cannot be read
-    /// or does not hold a certificate and its key, as while its files are being replaced, leaves
-    /// the attestation held in use until it expires.
-    pub(crate) async fn attested(&self) -> Result<Option<Arc<Attested>>, Error> {
-        let read = match &self.credential {
-            Credential::AccessKey(_) | Credential::Token(_) => return Ok(None),
-            Credential::Certificate { certificate, key } => read(certificate)
-                .and_then(|chain_pem| {
-                    Ok((
-                        chain_pem,
-                        crate::credentials::read_secret(key, "the private key")?,
-                    ))
-                })
-                .map(|(chain_pem, key_pem)| {
-                    (chain_pem, key_pem, certificate.display().to_string())
-                }),
-            Credential::Spiffe(api) => api
-                .fetch(now())
-                .await
-                .map(|(chain_pem, key_pem)| (chain_pem, key_pem, api.describe()))
-                .map_err(Error::Credential),
-        };
-        let mut state = self.state.lock().await;
-        let held = state.attested.clone();
-        let usable = || held.clone().filter(|held| held.not_after > now());
-        let (chain_pem, key_pem, named) = match read {
-            Ok(read) => read,
-            Err(error) => return usable().map(Some).ok_or(error),
-        };
-        if let Some(held) = &held {
-            if held.chain_pem == chain_pem && held.key_pem == key_pem {
-                return Ok(Some(Arc::clone(held)));
-            }
-        }
-        let attested = match Attested::of(chain_pem, key_pem) {
-            Ok(attested) => Arc::new(attested),
-            Err(error) => {
-                return usable()
-                    .map(Some)
-                    .ok_or_else(|| Error::Credential(format!("{named}: {error}")));
-            }
-        };
-        // Another certificate: the tokens bound to the one before go with it.
-        state.tokens.clear();
-        state.attested = Some(Arc::clone(&attested));
-        Ok(Some(attested))
+    /// The certificate the credential shows now: the one a new connection shows.
+    pub(crate) async fn certificate(&self) -> Result<Option<Arc<Certificate>>, Error> {
+        self.credential.certificate().await
     }
 
     /// The headers of one request of `method` to `url` toward a `listener` on a connection that
-    /// shows `attested`, with the `nonce` the Plane gave: `authorization`, and toward a TLS
-    /// listener, for a token bound to a key, its `dpop` proof.
+    /// shows `certificate`, with the `nonce` the Plane gave: `authorization`, and toward a TLS
+    /// listener its `dpop` proof.
     pub(crate) async fn headers(
         &self,
         listener: Listener,
-        attested: Option<&Arc<Attested>>,
+        certificate: Option<&Arc<Certificate>>,
         method: &str,
         url: &str,
         nonce: Option<&str>,
     ) -> Result<Vec<(&'static str, String)>, Error> {
-        if let Credential::Token(token) = &self.credential {
-            certificate_asked(listener)?;
-            return Ok(vec![(
-                "authorization",
-                format!("Bearer {}", token.as_str()),
-            )]);
-        }
-        let mut state = self.state.lock().await;
-        let issued = self.token(&mut state, listener, attested).await?;
-        match issued.profile {
-            Profile::Dpop => {
-                let key = match attested {
-                    Some(attested) => &attested.proof_key,
-                    None => state
-                        .bound
-                        .as_deref()
-                        .ok_or_else(|| Error::Credential("no key bound".to_owned()))?,
-                };
-                let proof = key
-                    .proof(method, url, Some(&issued.token), nonce, now())
-                    .map_err(Error::Credential)?;
-                Ok(vec![
-                    ("authorization", format!("DPoP {}", issued.token.as_str())),
-                    ("dpop", proof),
-                ])
+        let (binding, proof_key) = match listener {
+            Listener::Mtls if certificate.is_none() => {
+                return Err(crate::credential::certificate_required(
+                    "the credential is not a certificate or an SVID",
+                ));
             }
-            Profile::Bearer | Profile::Certificate => Ok(vec![(
-                "authorization",
-                format!("Bearer {}", issued.token.as_str()),
-            )]),
+            Listener::Mtls => (Binding::Certificate, None),
+            Listener::Tls => (Binding::Dpop, Some(self.credential.proof_key().await?)),
+        };
+        let token = self.token(binding, certificate, proof_key.as_ref()).await?;
+        let authorization = format!(
+            "{} {}",
+            crate::endpoint::scheme(token.token_type()),
+            token.value()
+        );
+        match proof_key {
+            Some(key) => {
+                let proof = key
+                    .proof(method, url, Some(token.value()), nonce, now())
+                    .map_err(Error::Credential)?;
+                Ok(vec![("authorization", authorization), ("dpop", proof)])
+            }
+            None => Ok(vec![("authorization", authorization)]),
         }
     }
 
     /// The Plane refused the token: the next request asks another.
     pub(crate) async fn forget(&self) {
-        self.state.lock().await.tokens.clear();
+        self.tokens.lock().await.clear();
     }
 
-    /// The token toward the resource for `listener`: the one held while it serves, else a new
-    /// one; while the Authority Plane cannot give another, the one held serves until it ends.
+    /// The token toward the resource bound as `binding` asks: the one held while it serves, else a
+    /// new one; while the Authority Plane is unavailable, the one held serves until it ends, and a
+    /// refusal drops it.
     async fn token(
         &self,
-        state: &mut State,
-        listener: Listener,
-        attested: Option<&Arc<Attested>>,
-    ) -> Result<Issued, Error> {
-        let mut profile = match (&self.credential, listener) {
-            (Credential::AccessKey(_), Listener::Tls) if state.bound.is_some() => Profile::Dpop,
-            (Credential::AccessKey(_), Listener::Tls) => Profile::Bearer,
-            (Credential::AccessKey(_), Listener::Mtls) => return Err(certificate_refusal()),
-            (_, Listener::Tls) => Profile::Dpop,
-            (_, Listener::Mtls) => Profile::Certificate,
-        };
+        binding: Binding,
+        certificate: Option<&Arc<Certificate>>,
+        proof_key: Option<&Arc<ProofKey>>,
+    ) -> Result<Token, Error> {
+        let key = (
+            binding,
+            certificate.map(|certificate| certificate.x5t().to_owned()),
+            proof_key.map(|key| key.jkt().to_owned()),
+        );
+        let mut tokens = self.tokens.lock().await;
         let now = now();
-        let mut key = (profile, confirmation(state, profile, attested));
-        let held = state.tokens.get(&key).cloned();
-        if let Some(issued) = held.as_ref().filter(|issued| issued.serves(now)) {
-            return Ok(issued.clone());
+        if let Some(held) = tokens.get(&key).filter(|held| held.serves(now)) {
+            return Ok(held.token.clone());
         }
-        let mut obtained = self.obtain(state, profile, attested, now).await;
-        // The Authority Plane binds every token, as under `regulated`: the access key's bearer ask
-        // is refused for the proof it lacked, and the client binds a key of its own, once.
-        if profile == Profile::Bearer
-            && matches!(&obtained, Err(Error::Refusal(refusal)) if refusal.code == Refusal::INVALID_DPOP_PROOF)
-        {
-            state.bound = Some(Arc::new(ProofKey::generate().map_err(Error::Credential)?));
-            profile = Profile::Dpop;
-            key = (profile, confirmation(state, profile, attested));
-            obtained = self.obtain(state, profile, attested, now).await;
-        }
+        let obtained = self.obtain(binding, certificate, proof_key, now).await;
         match obtained {
-            Ok(issued) => {
-                state.tokens.insert(key, issued.clone());
-                Ok(issued)
+            Ok(token) => {
+                let lifetime = token.expires_at().saturating_sub(now);
+                tokens.retain(|_, held| held.valid(now));
+                tokens.insert(
+                    key,
+                    Held {
+                        token: token.clone(),
+                        ahead: lifetime / 3,
+                    },
+                );
+                Ok(token)
             }
-            Err(_) if held.as_ref().is_some_and(|issued| issued.valid(now)) => {
-                Ok(held.unwrap_or_else(|| unreachable!("checked above")))
-            }
-            Err(error) => Err(error),
+            Err(error) => match tokens.get(&key).filter(|held| held.valid(now)) {
+                Some(held) if unavailable(&error) => Ok(held.token.clone()),
+                _ => {
+                    // Refused, not unreachable: the credential is no longer admitted, so the token
+                    // held is not sent again.
+                    tokens.remove(&key);
+                    Err(error)
+                }
+            },
         }
     }
 
-    /// A new token, checked to be what was asked.
+    /// A new token of the credential, checked to be bound as asked: never asked with an expired
+    /// certificate, and never past its end.
     async fn obtain(
         &self,
-        state: &mut State,
-        profile: Profile,
-        attested: Option<&Arc<Attested>>,
+        binding: Binding,
+        certificate: Option<&Arc<Certificate>>,
+        proof_key: Option<&Arc<ProofKey>>,
         now: u64,
-    ) -> Result<Issued, Error> {
-        if let Some(attested) = attested {
-            if attested.not_after <= now {
-                return Err(Error::Credential(format!(
-                    "the attestation of {} has expired: no token is asked with it; renew the \
-                     certificate",
-                    attested.identifier
-                )));
+    ) -> Result<Token, Error> {
+        if let Some(certificate) = certificate {
+            if certificate.not_after() <= now {
+                return Err(certificate_expired(certificate));
             }
         }
-        let authority = self.authority(state, now).await?;
-        let url = token_url(&authority.url);
-        let mut form = vec![
-            ("grant_type", "client_credentials".to_owned()),
-            ("resource", self.resource.to_string()),
-        ];
-        let mut basic = None;
-        match (&self.credential, attested) {
-            (Credential::AccessKey(file), _) => {
-                let key = AccessKey::read(file)?;
-                let pair = Zeroizing::new(format!(
-                    "{}:{}",
-                    url_form(&key.access_key),
-                    url_form(&key.secret_key)
-                ));
-                basic = Some(Zeroizing::new(format!(
-                    "Basic {}",
-                    STANDARD.encode(pair.as_bytes())
-                )));
+        let endpoint = TokenEndpoint::new(
+            Arc::clone(&self.authority),
+            self.resource.clone(),
+            binding,
+            certificate.cloned(),
+            proof_key.cloned(),
+        );
+        let request = TokenRequest::new(self.resource.clone(), binding, endpoint);
+        let token = self.credential.token(&request).await?;
+        let refused = |why: &str| Error::Refusal(Refusal::unauthenticated(why.to_owned()));
+        let bound = match (binding, proof_key, certificate) {
+            (Binding::Dpop, Some(key), _) => {
+                token.token_type() == TokenType::Dpop && token.bound() == key.jkt()
             }
-            (_, Some(attested)) => form.push(("client_id", attested.identifier.clone())),
-            (_, None) => return Err(Error::Credential("no attestation is read".to_owned())),
-        }
-        let bound = state.bound.clone();
-        let proof_key = match (profile, attested) {
-            (Profile::Dpop, Some(attested)) => Some(&attested.proof_key),
-            (Profile::Dpop, None) => bound.as_deref(),
-            _ => None,
-        };
-        let client = self
-            .roots
-            .http_client(attested.map(Arc::as_ref), self.timeout)?;
-        let mut retried = false;
-        let response = loop {
-            let mut request = client
-                .post(&url)
-                .header("accept", "application/json")
-                .form(&form);
-            if let Some(basic) = &basic {
-                request = request.header("authorization", basic.as_str());
+            (Binding::Certificate, _, Some(certificate)) => {
+                token.token_type() == TokenType::Bearer && token.bound() == certificate.x5t()
             }
-            if let Some(key) = proof_key {
-                let proof = key
-                    .proof("POST", &url, None, state.nonce.as_deref(), now)
-                    .map_err(Error::Credential)?;
-                request = request.header("dpop", proof);
-            }
-            let response = request.send().await.map_err(crate::client::http_failure)?;
-            let given = header(&response, "dpop-nonce");
-            let asked = given.is_some() && given != state.nonce;
-            if given.is_some() {
-                state.nonce = given;
-            }
-            let status = response.status().as_u16();
-            let bytes = response
-                .bytes()
-                .await
-                .map_err(crate::client::http_failure)?;
-            if status != 200 {
-                let refusal = token_refusal(status, &bytes);
-                if refusal.code == Refusal::USE_DPOP_NONCE
-                    && proof_key.is_some()
-                    && asked
-                    && !retried
-                {
-                    retried = true;
-                    continue;
-                }
-                return Err(refusal.into());
-            }
-            break bytes;
-        };
-        let answer: TokenAnswer = serde_json::from_slice(&response).map_err(|error| {
-            Refusal::malformed(format!(
-                "the Authority Plane's token answer does not read: {error}"
-            ))
-        })?;
-        self.check(&answer, &authority, profile, attested, proof_key)?;
-        let ends = attested.map_or(u64::MAX, |attested| attested.not_after);
-        Ok(Issued {
-            token: Zeroizing::new(answer.access_token),
-            profile,
-            expires_at: now.saturating_add(answer.expires_in).min(ends),
-            ahead: answer.expires_in / 3,
-        })
-    }
-
-    /// Refuses a token that is not what was asked: an access token of the profile asked, bound
-    /// as asked, toward the resource asked, from the issuer the Platform Plane publishes.
-    fn check(
-        &self,
-        answer: &TokenAnswer,
-        authority: &AuthorityPlane,
-        profile: Profile,
-        attested: Option<&Arc<Attested>>,
-        proof_key: Option<&ProofKey>,
-    ) -> Result<(), Error> {
-        let refused = |why: String| Error::Refusal(Refusal::unauthenticated(why));
-        let claims = access_token_claims(&answer.access_token).ok_or_else(|| {
-            refused("the token endpoint issued something other than an access token".to_owned())
-        })?;
-        let expected_type = if profile == Profile::Dpop {
-            "DPoP"
-        } else {
-            "Bearer"
-        };
-        if !answer.token_type.eq_ignore_ascii_case(expected_type) {
-            return Err(refused(format!(
-                "the token endpoint issued a {} token where a {expected_type} one was asked",
-                answer.token_type
-            )));
-        }
-        let bound = match (profile, attested, proof_key) {
-            (Profile::Dpop, _, Some(key)) => {
-                claims["cnf"] == serde_json::json!({ "jkt": key.jkt() })
-            }
-            (Profile::Certificate, Some(attested), _) => {
-                claims["cnf"] == serde_json::json!({ "x5t#S256": attested.x5t })
-            }
-            (Profile::Bearer, _, _) => claims.get("cnf").is_none(),
             _ => false,
         };
         if !bound {
             return Err(refused(
-                "the token endpoint bound the token to another confirmation than the one asked"
-                    .to_owned(),
+                "the credential gave a token bound to another confirmation than the one asked",
             ));
         }
-        if claims["iss"].as_str() != Some(authority.issuer.as_str()) {
-            return Err(refused(format!(
-                "the token was issued by another issuer than {}",
-                authority.issuer
-            )));
+        let printable = !token.value().is_empty()
+            && token
+                .value()
+                .bytes()
+                .all(|byte| (0x21..0x7f).contains(&byte));
+        if !printable {
+            return Err(refused("the credential gave a token that is not one word"));
         }
-        if claims["aud"].as_str() != Some(self.resource.to_string().as_str()) {
-            return Err(refused(format!("the token is not for {}", self.resource)));
+        if token.expires_at() <= now {
+            return Err(refused("the credential gave a token that has expired"));
         }
-        Ok(())
+        let ends = certificate.map_or(u64::MAX, |certificate| certificate.not_after());
+        Ok(Token::new(
+            token.value(),
+            token.token_type(),
+            token.expires_at().min(ends),
+            token.bound(),
+        ))
     }
-
-    /// The Authority Plane the Platform Plane names: the document held, read again every
-    /// `platform.refresh`; while the Platform Plane cannot be read, the one held serves.
-    async fn authority(&self, state: &mut State, now: u64) -> Result<AuthorityPlane, Error> {
-        if let Some(held) = &state.authority {
-            if now.saturating_sub(held.read_at) < PLATFORM_REFRESH.as_secs() {
-                return Ok(held.clone());
-            }
-        }
-        match self.read_platform(now).await {
-            Ok(read) => {
-                state.authority = Some(read.clone());
-                Ok(read)
-            }
-            Err(_) if state.authority.is_some() => Ok(state
-                .authority
-                .clone()
-                .unwrap_or_else(|| unreachable!("checked above"))),
-            Err(error) => Err(error),
-        }
-    }
-
-    async fn read_platform(&self, now: u64) -> Result<AuthorityPlane, Error> {
-        let platform = self
-            .platform
-            .as_deref()
-            .ok_or_else(|| Error::InvalidOption("no platform endpoint".to_owned()))?;
-        let client = self.roots.http_client(None, self.timeout)?;
-        let response = client
-            .get(format!("{platform}{PLATFORM_PATH}"))
-            .header("accept", "application/json")
-            .send()
-            .await
-            .map_err(crate::client::http_failure)?;
-        let document: Platform = crate::client::decode_http(response).await?;
-        let wrong = |why: String| {
-            Error::Refusal(Refusal::malformed(format!(
-                "the Platform Plane's document at {platform}: {why}"
-            )))
-        };
-        if document.version != 1 {
-            return Err(wrong(format!(
-                "document version {} is not 1",
-                document.version
-            )));
-        }
-        let authority = Identifier::parse(&document.authority.identifier)
-            .map_err(|refusal| wrong(refusal.message))?;
-        if authority.kind() != Kind::AuthorityPlane
-            || authority.org() != document.org
-            || authority.partition().to_string() != document.partition
-        {
-            return Err(wrong(format!(
-                "{authority} is not the Authority Plane of {}/{}",
-                document.org, document.partition
-            )));
-        }
-        if self.resource.org() != document.org
-            || self.resource.partition().to_string() != document.partition
-        {
-            return Err(Error::InvalidOption(format!(
-                "the resource {} is not of the Platform Plane's partition, {}/{}: its tokens \
-                 would be asked of another installation",
-                self.resource, document.org, document.partition
-            )));
-        }
-        if document.authority.issuer.is_empty() {
-            return Err(wrong("the Authority Plane has no issuer".to_owned()));
-        }
-        Ok(AuthorityPlane {
-            url: https_base("the Authority Plane's url", &document.authority.url)
-                .map_err(|error| wrong(error.to_string()))?,
-            issuer: document.authority.issuer,
-            read_at: now,
-        })
-    }
-}
-
-/// What a held token of `profile` is bound to: the certificate's or the key's thumbprint.
-fn confirmation(state: &State, profile: Profile, attested: Option<&Arc<Attested>>) -> String {
-    match (profile, attested) {
-        (Profile::Bearer, _) => String::new(),
-        (Profile::Dpop, Some(attested)) => attested.proof_key.jkt().to_owned(),
-        (Profile::Dpop, None) => state
-            .bound
-            .as_ref()
-            .map(|key| key.jkt().to_owned())
-            .unwrap_or_default(),
-        (Profile::Certificate, Some(attested)) => attested.x5t.clone(),
-        (Profile::Certificate, None) => String::new(),
-    }
-}
-
-/// An access key or a given token toward a listener that asks for a client certificate.
-fn certificate_asked(listener: Listener) -> Result<(), Error> {
-    match listener {
-        Listener::Tls => Ok(()),
-        Listener::Mtls => Err(certificate_refusal()),
-    }
-}
-
-fn certificate_refusal() -> Error {
-    Error::Refusal(Refusal::validation(
-        Refusal::TLS_CLIENT_CERTIFICATE_REQUIRED,
-        "the Data Plane asks for a client certificate, and this client signs in with an access \
-         key or a token: use a certificate or an SVID, or a listener without mutual TLS"
-            .to_owned(),
-    ))
-}
-
-/// A given token is an access key's bearer for this Data Plane: no `cnf`, `aud` the resource.
-fn check_given_token(token: &str, resource: &Identifier) -> Result<(), Error> {
-    let claims = access_token_claims(token).ok_or_else(|| {
-        Error::Credential(
-            "the token given is not an access token (a JWT of type at+jwt)".to_owned(),
-        )
-    })?;
-    if claims.get("cnf").is_some() {
-        return Err(Error::Credential(
-            "the token given is bound to a key or a certificate: a client sends it only with \
-             that key, so give the credential instead"
-                .to_owned(),
-        ));
-    }
-    if claims["aud"].as_str() != Some(resource.to_string().as_str()) {
-        return Err(Error::Credential(format!(
-            "the token given is not for {resource}"
-        )));
-    }
-    Ok(())
-}
-
-/// The claims of an access token (a JWT whose `typ` is `at+jwt`), unverified: what the client
-/// checks it asked for, never what it trusts.
-fn access_token_claims(token: &str) -> Option<Value> {
-    let mut parts = token.split('.');
-    let (header, payload, _signature) = (parts.next()?, parts.next()?, parts.next()?);
-    if parts.next().is_some() {
-        return None;
-    }
-    let decode = |part: &str| -> Option<Value> {
-        serde_json::from_slice(&URL_SAFE_NO_PAD.decode(part).ok()?).ok()
-    };
-    let header = decode(header)?;
-    let typ = header["typ"].as_str()?;
-    if !typ.eq_ignore_ascii_case("at+jwt") && !typ.eq_ignore_ascii_case("application/at+jwt") {
-        return None;
-    }
-    decode(payload).filter(Value::is_object)
-}
-
-/// RFC 6749's refusal of the token endpoint: its `error` as the code, its description as the
-/// message; a refusal in Permguard's envelope keeps its code and message.
-fn token_refusal(status: u16, body: &[u8]) -> Refusal {
-    let parsed: Option<Value> = serde_json::from_slice(body).ok();
-    let text = |names: [&str; 2]| {
-        parsed.as_ref().and_then(|value| {
-            names
-                .iter()
-                .find_map(|name| value[name].as_str())
-                .map(|text| text.chars().filter(|c| !c.is_control()).take(256).collect())
-        })
-    };
-    let code: Option<String> = text(["error", "code"]);
-    let message: Option<String> = text(["error_description", "message"]);
-    Refusal {
-        error_class: crate::client::http_class(status).to_owned(),
-        code: code.unwrap_or_else(|| Refusal::HTTP_STATUS.to_owned()),
-        message: message.unwrap_or_else(|| "the Authority Plane issued no token".to_owned()),
-        http_status: Some(status),
-        grpc_status: None,
-    }
-}
-
-fn header(response: &reqwest::Response, name: &str) -> Option<String> {
-    response
-        .headers()
-        .get(name)
-        .and_then(|value| value.to_str().ok())
-        .map(str::to_owned)
-}
-
-/// RFC 6749 appendix B: the client id and secret are form-encoded before Basic.
-fn url_form(text: &str) -> String {
-    let mut encoded = String::with_capacity(text.len());
-    for byte in text.bytes() {
-        match byte {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'*' => {
-                encoded.push(char::from(byte));
-            }
-            b' ' => encoded.push('+'),
-            _ => encoded.push_str(&format!("%{byte:02X}")),
-        }
-    }
-    encoded
-}
-
-/// The Authority Plane's token endpoint at `base`, an address `https_base` wrote: the URL a token
-/// request's DPoP proof names.
-pub(crate) fn token_url(base: &str) -> String {
-    format!("{base}{TOKEN_PATH}")
-}
-
-/// An `https://` address with no path, query or credentials, written without a trailing `/`.
-pub(crate) fn https_base(what: &str, url: &str) -> Result<String, Error> {
-    let parsed = reqwest::Url::parse(url)
-        .map_err(|error| Error::InvalidOption(format!("{what} {url:?}: {error}")))?;
-    let bare = parsed.scheme() == "https"
-        && parsed.host_str().is_some()
-        && matches!(parsed.path(), "" | "/")
-        && parsed.query().is_none()
-        && parsed.fragment().is_none()
-        && parsed.username().is_empty()
-        && parsed.password().is_none();
-    if !bare {
-        return Err(Error::InvalidOption(format!(
-            "{what} {url:?} is not an https:// address with no path, query or credentials"
-        )));
-    }
-    Ok(url.trim_end_matches('/').to_owned())
-}
-
-fn read(file: &Path) -> Result<Vec<u8>, Error> {
-    std::fs::read(file)
-        .map_err(|error| Error::Credential(format!("reading {}: {error}", file.display())))
 }
