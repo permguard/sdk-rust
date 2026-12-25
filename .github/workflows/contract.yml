@@ -61,4 +61,4 @@ jobs:
         run: cargo test --locked --test e2e -- --ignored --nocapture
       - name: The server's log
         if: failure()
-        run: tail -100 "$RUNNER_TEMP/server.log"
+        run: tail -n 100 "$RUNNER_TEMP/server.log"
