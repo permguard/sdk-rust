@@ -2,12 +2,18 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! The shared vectors of Permguard's contracts, `tests/vectors/identifiers.json` and
-//! `tests/vectors/selectors.json`, copies of the release `PERMGUARD_CONTRACT` names
-//! (`scripts/check-contract.sh` checks them): every accepted text reads as its parts and writes
-//! back unchanged, every refused one is refused with its code, a text of one form is refused as
-//! the others, and prefixes and selectors cover exactly what the vectors say.
+//! `tests/vectors/selectors.json`, copies of the commit `PERMGUARD_CONTRACT` names
+//! (`scripts/check-contract.sh` checks them): every accepted name, identifier, prefix and reference
+//! reads as its parts and writes back unchanged, every refused one is refused `invalid_argument`
+//! for the reason the vector names, a text of one form is refused as the others, every
+//! identifier's SPIFFE ID maps both ways, every construction makes what the parser reads, and
+//! prefixes and selectors cover exactly what the vectors say.
 
-use permguard::{Identifier, Kind, Naming, Prefix, Reference, Resource, Selector};
+use permguard::identifier::{Expected, Reason};
+use permguard::{
+    Kind, MAX_BYTES, Name, Naming, ObjectKind, Org, ParseError, Partition, PermguardId,
+    PermguardIdPrefix, Reference, Resource, Scope, Segment, Selector, Tenant,
+};
 use serde_json::Value;
 
 fn vectors(name: &str) -> Value {
@@ -15,8 +21,20 @@ fn vectors(name: &str) -> Value {
     serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap()
 }
 
+fn entries<'a>(vectors: &'a Value, section: &str, outcome: &str) -> &'a [Value] {
+    let entries = vectors[section][outcome].as_array().unwrap();
+    assert!(!entries.is_empty(), "{section}.{outcome} holds vectors");
+    entries
+}
+
 fn text(entry: &Value) -> &str {
     entry["text"].as_str().unwrap()
+}
+
+fn field<'a>(entry: &'a Value, name: &str) -> &'a str {
+    entry[name]
+        .as_str()
+        .unwrap_or_else(|| panic!("{name} of {entry}"))
 }
 
 /// A part of a vector: a string, or `None` for JSON null.
@@ -24,147 +42,313 @@ fn part(entry: &Value, name: &str) -> Option<String> {
     entry[name].as_str().map(str::to_owned)
 }
 
-#[test]
-fn sec_048_identifiers_prefixes_and_references_follow_the_shared_vectors() {
+/// Every refused text of `section` is refused by `parse` as `expected`, `invalid_argument`, for
+/// the reason the vector names.
+fn refused<T: std::fmt::Debug>(
+    section: &str,
+    expected: Expected,
+    parse: impl Fn(&str) -> Result<T, ParseError>,
+) {
     let vectors = vectors("identifiers.json");
-    assert_eq!(vectors["max_bytes"], permguard::MAX_BYTES);
-    for kind in vectors["kinds"].as_array().unwrap() {
-        let identifier = format!(
-            "permguard://acme.com/global/eu-west-1/{}",
-            kind["kind"].as_str().unwrap()
+    for entry in entries(&vectors, section, "refused") {
+        let input = text(entry);
+        let error = parse(input).expect_err(input);
+        assert_eq!(error.code(), field(entry, "code"), "{input}");
+        assert_eq!(error.expected(), expected, "{input}");
+        assert_eq!(
+            error.reason().as_str(),
+            field(entry, "reason"),
+            "{input} ({})",
+            entry["why"]
         );
-        let naming = match kind["naming"].as_str().unwrap() {
-            "always" => Naming::Always,
-            "never" => Naming::Never,
-            _ => Naming::Successor,
+    }
+}
+
+#[test]
+fn every_kind_and_object_kind_is_the_vectors() {
+    let vectors = vectors("identifiers.json");
+    assert_eq!(vectors["max_bytes"], MAX_BYTES);
+    let kinds = vectors["kinds"].as_array().unwrap();
+    assert_eq!(kinds.len(), Kind::ALL.len());
+    for entry in kinds {
+        let kind = Kind::parse(field(entry, "kind")).unwrap();
+        let naming = match kind.naming() {
+            Naming::Always => "always",
+            Naming::Never => "never",
         };
-        let read = Identifier::parse(&identifier).map(|identifier| identifier.kind());
-        match read {
-            Ok(read) => {
-                assert_eq!(read.naming(), naming, "{identifier}");
-                assert_eq!(read.port(), kind["port"].as_u64().map(|port| port as u16));
-            }
-            Err(_) => assert_eq!(naming, Naming::Always, "{identifier}: a name is needed"),
-        }
-    }
-
-    for entry in vectors["identifiers"]["accepted"].as_array().unwrap() {
-        let identifier = Identifier::parse(text(entry))
-            .unwrap_or_else(|error| panic!("{}: {error}", text(entry)));
-        assert_eq!(identifier.to_string(), text(entry));
-        assert_eq!(identifier.org(), entry["org"]);
-        assert_eq!(identifier.partition().to_string(), entry["partition"]);
-        assert_eq!(identifier.region(), entry["region"]);
-        assert_eq!(identifier.kind().as_str(), entry["kind"]);
+        assert_eq!(naming, field(entry, "naming"), "{kind}");
         assert_eq!(
-            identifier.tenant().map(ToString::to_string),
-            part(entry, "tenant")
+            kind.port(),
+            entry["port"].as_u64().map(|port| port as u16),
+            "{kind}"
         );
         assert_eq!(
-            identifier
-                .principal()
-                .map(|principal| principal.as_str().to_owned()),
-            part(entry, "principal")
-        );
-        assert_eq!(identifier.name().map(str::to_owned), part(entry, "name"));
-        assert!(Prefix::parse(text(entry)).is_err() && Reference::parse(text(entry)).is_err());
-    }
-    for entry in vectors["identifiers"]["refused"].as_array().unwrap() {
-        let refused = Identifier::parse(text(entry)).expect_err(text(entry));
-        assert_eq!(
-            refused.code,
-            entry["code"].as_str().unwrap(),
-            "{}",
-            text(entry)
+            Some(kind.platform_only()),
+            entry["platform_only"].as_bool(),
+            "{kind}"
         );
     }
-
-    for entry in vectors["prefixes"]["accepted"].as_array().unwrap() {
-        let prefix =
-            Prefix::parse(text(entry)).unwrap_or_else(|error| panic!("{}: {error}", text(entry)));
-        assert_eq!(prefix.to_string(), text(entry));
-        assert_eq!(prefix.org(), entry["org"]);
-        assert_eq!(prefix.partition().to_string(), entry["partition"]);
-        let segments: Vec<&str> = entry["segments"]
+    let listed = |name: &str| -> Vec<&str> {
+        vectors[name]
             .as_array()
             .unwrap()
             .iter()
-            .map(|s| s.as_str().unwrap())
+            .map(|kind| kind.as_str().unwrap())
+            .collect()
+    };
+    let all: Vec<&str> = ObjectKind::ALL.iter().map(|kind| kind.as_str()).collect();
+    assert_eq!(listed("object_kinds"), all);
+    let community: Vec<&str> = ObjectKind::ALL
+        .into_iter()
+        .filter(|kind| kind.is_served_by_community())
+        .map(ObjectKind::as_str)
+        .collect();
+    assert_eq!(listed("community_object_kinds"), community);
+}
+
+#[test]
+fn names_read_in_their_two_forms_or_are_refused_for_their_reason() {
+    let vectors = vectors("identifiers.json");
+    for entry in entries(&vectors, "names", "accepted") {
+        let name = Name::parse(text(entry)).unwrap_or_else(|error| panic!("{error}"));
+        assert_eq!(Some(name.is_uuid()), entry["uuid"].as_bool(), "{name}");
+        assert_eq!(name.to_string(), text(entry));
+    }
+    refused("names", Expected::Name, Name::parse);
+}
+
+#[test]
+fn identifiers_read_as_their_parts_and_map_to_their_spiffe_id_both_ways() {
+    let vectors = vectors("identifiers.json");
+    for entry in entries(&vectors, "identifiers", "accepted") {
+        let input = text(entry);
+        let id = PermguardId::parse(input).unwrap_or_else(|error| panic!("{error}"));
+        assert_eq!(id.to_string(), input);
+        assert_eq!(id.org().as_str(), field(entry, "org"), "{input}");
+        assert_eq!(id.partition().to_string(), field(entry, "partition"));
+        assert_eq!(id.region().as_str(), field(entry, "region"), "{input}");
+        assert_eq!(id.tenant().to_string(), field(entry, "tenant"), "{input}");
+        assert_eq!(id.kind().as_str(), field(entry, "kind"), "{input}");
+        assert_eq!(id.name().map(Name::to_string), part(entry, "name"));
+        assert_eq!(id.pool().map(Name::to_string), part(entry, "pool"));
+        assert_eq!(
+            id.object_kind().map(|kind| kind.as_str().to_owned()),
+            part(entry, "object_kind"),
+            "{input}"
+        );
+        assert_eq!(
+            id.object_id().map(Name::to_string),
+            part(entry, "object_id")
+        );
+        assert_eq!(
+            id.parent().map(|parent| parent.to_string()),
+            part(entry, "parent")
+        );
+        let spiffe = field(entry, "spiffe");
+        assert_eq!(id.to_spiffe(), spiffe, "{input}");
+        assert_eq!(
+            PermguardId::from_spiffe(spiffe).as_ref(),
+            Ok(&id),
+            "{spiffe}"
+        );
+    }
+    refused("identifiers", Expected::Identifier, PermguardId::parse);
+    refused("spiffe", Expected::SpiffeId, PermguardId::from_spiffe);
+}
+
+#[test]
+fn prefixes_cover_exactly_what_the_vectors_say() {
+    let vectors = vectors("identifiers.json");
+    for entry in entries(&vectors, "prefixes", "accepted") {
+        let input = text(entry);
+        let prefix = PermguardIdPrefix::parse(input).unwrap_or_else(|error| panic!("{error}"));
+        assert_eq!(prefix.to_string(), input);
+        assert_eq!(prefix.org().as_str(), field(entry, "org"), "{input}");
+        assert_eq!(prefix.partition().to_string(), field(entry, "partition"));
+        // Its parts, read through the typed accessors, are the segments the vector splits.
+        let segments: Vec<String> = [
+            prefix.region().map(Segment::to_string),
+            prefix.tenant().map(|tenant| tenant.to_string()),
+            prefix.kind().map(|kind| kind.to_string()),
+            prefix.pool().map(|pool| pool.to_string()),
+            prefix.object_kind().map(|kind| kind.to_string()),
+        ]
+        .into_iter()
+        .flatten()
+        .collect();
+        let expected: Vec<&str> = entry["segments"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|segment| segment.as_str().unwrap())
             .collect();
-        assert_eq!(prefix.segments(), segments);
+        assert_eq!(segments, expected, "{input}");
+        assert_eq!(prefix.depth(), expected.len(), "{input}");
         for (list, covers) in [("covers", true), ("covers_not", false)] {
-            for identifier in entry[list].as_array().unwrap() {
-                let identifier = Identifier::parse(identifier.as_str().unwrap()).unwrap();
-                assert_eq!(
-                    prefix.covers(&identifier),
-                    covers,
-                    "{prefix} and {identifier}"
-                );
+            for id in entry[list].as_array().unwrap() {
+                let id = PermguardId::parse(id.as_str().unwrap()).unwrap();
+                assert_eq!(prefix.covers(&id), covers, "{prefix} and {id}");
             }
         }
-        assert!(Identifier::parse(text(entry)).is_err() && Reference::parse(text(entry)).is_err());
     }
-    for entry in vectors["prefixes"]["refused"].as_array().unwrap() {
-        let refused = Prefix::parse(text(entry)).expect_err(text(entry));
+    refused("prefixes", Expected::Prefix, PermguardIdPrefix::parse);
+}
+
+#[test]
+fn references_read_as_their_parts() {
+    let vectors = vectors("identifiers.json");
+    for entry in entries(&vectors, "references", "accepted") {
+        let input = text(entry);
+        let reference = Reference::parse(input).unwrap_or_else(|error| panic!("{error}"));
+        assert_eq!(reference.to_string(), input);
         assert_eq!(
-            refused.code,
-            entry["code"].as_str().unwrap(),
+            reference.identifier().to_string(),
+            field(entry, "identifier")
+        );
+        assert_eq!(reference.tenant().to_string(), field(entry, "tenant"));
+        assert_eq!(reference.zone().map(str::to_owned), part(entry, "zone"));
+        assert_eq!(reference.ledger().map(str::to_owned), part(entry, "ledger"));
+        assert_eq!(reference.ref_name().map(str::to_owned), part(entry, "ref"));
+    }
+    refused("references", Expected::Reference, Reference::parse);
+}
+
+/// An identifier is never a prefix nor a reference, and so on for each form.
+#[test]
+fn each_form_refuses_the_texts_of_the_others() {
+    let vectors = vectors("identifiers.json");
+    for entry in entries(&vectors, "identifiers", "accepted") {
+        assert!(
+            PermguardIdPrefix::parse(text(entry)).is_err(),
             "{}",
             text(entry)
         );
+        assert!(Reference::parse(text(entry)).is_err(), "{}", text(entry));
     }
-
-    for entry in vectors["references"]["accepted"].as_array().unwrap() {
-        let reference = Reference::parse(text(entry))
-            .unwrap_or_else(|error| panic!("{}: {error}", text(entry)));
-        assert_eq!(reference.to_string(), text(entry));
-        assert_eq!(reference.identifier().to_string(), entry["identifier"]);
-        assert_eq!(reference.tenant().to_string(), entry["tenant"]);
-        assert_eq!(reference.zone().map(str::to_owned), part(entry, "zone"));
-        assert_eq!(
-            reference.ledger_name().map(str::to_owned),
-            part(entry, "ledger")
-        );
-        assert_eq!(reference.at().map(str::to_owned), part(entry, "ref"));
-        assert!(Identifier::parse(text(entry)).is_err() && Prefix::parse(text(entry)).is_err());
+    for entry in entries(&vectors, "prefixes", "accepted") {
+        assert!(PermguardId::parse(text(entry)).is_err(), "{}", text(entry));
+        assert!(Reference::parse(text(entry)).is_err(), "{}", text(entry));
     }
-    for entry in vectors["references"]["refused"].as_array().unwrap() {
-        let refused = Reference::parse(text(entry)).expect_err(text(entry));
-        assert_eq!(
-            refused.code,
-            entry["code"].as_str().unwrap(),
+    for entry in entries(&vectors, "references", "accepted") {
+        assert!(PermguardId::parse(text(entry)).is_err(), "{}", text(entry));
+        assert!(
+            PermguardIdPrefix::parse(text(entry)).is_err(),
             "{}",
             text(entry)
         );
     }
 }
 
+/// What the constructor a construction vector names makes of its parts.
+fn construct(entry: &Value, scope: &Scope) -> Result<PermguardId, ParseError> {
+    let tenant = || Tenant::parse(entry["tenant"].as_str().unwrap_or("platform")).unwrap();
+    let kind = || Kind::parse(field(entry, "kind")).unwrap();
+    let name = |name: &str| Name::parse(field(entry, name)).unwrap();
+    match field(entry, "constructor") {
+        "singleton" => PermguardId::singleton(scope, kind()),
+        "instance" => PermguardId::instance(scope, tenant(), kind(), &name("name")),
+        "identity_pool" => Ok(PermguardId::identity_pool(scope, tenant(), &name("pool"))),
+        "pool_object" => Ok(PermguardId::pool_object(
+            scope,
+            tenant(),
+            &name("pool"),
+            ObjectKind::parse(field(entry, "object_kind")).unwrap(),
+            &name("id"),
+        )),
+        other => panic!("{other} is no constructor"),
+    }
+}
+
 #[test]
-fn sec_048_references_are_written_in_the_native_form() {
+fn a_constructor_makes_what_the_parser_reads_and_refuses_what_it_refuses() {
+    let vectors = vectors("identifiers.json");
+    let scope = &vectors["construction"]["scope"];
+    let scope = Scope::new(
+        Org::parse(field(scope, "org")).unwrap(),
+        Partition::parse(field(scope, "partition")).unwrap(),
+        Segment::parse(field(scope, "region")).unwrap(),
+    );
+    for entry in entries(&vectors, "construction", "accepted") {
+        let made = construct(entry, &scope).unwrap_or_else(|error| panic!("{entry}: {error}"));
+        assert_eq!(made.to_string(), text(entry), "{entry}");
+        assert_eq!(PermguardId::parse(text(entry)).as_ref(), Ok(&made));
+    }
+    for entry in entries(&vectors, "construction", "refused") {
+        let error = construct(entry, &scope).expect_err(&entry.to_string());
+        assert_eq!(error.code(), field(entry, "code"), "{entry}");
+        assert_eq!(error.reason().as_str(), field(entry, "reason"), "{entry}");
+        assert_eq!(error.expected(), Expected::Identifier, "{entry}");
+    }
+}
+
+#[test]
+fn references_and_prefixes_are_built_from_typed_parts() {
+    let scope = Scope::new(
+        Org::parse("acme.com").unwrap(),
+        Partition::Global,
+        Segment::parse("eu-west-1").unwrap(),
+    );
+    let billing = Name::parse("billing").unwrap();
     let control =
-        Identifier::parse("permguard://acme.com/global/eu-west-1/control-plane/billing").unwrap();
-    let zone =
-        Reference::zone_of(control.clone(), permguard::Tenant::Application, "delivery").unwrap();
+        PermguardId::instance(&scope, Tenant::Platform, Kind::ControlPlane, &billing).unwrap();
     assert_eq!(
-        zone.ledger("release-pipeline", Some("main"))
+        Reference::ledger_of(
+            &control,
+            Tenant::Platform,
+            "delivery",
+            "release-pipeline",
+            Some("main")
+        )
+        .unwrap()
+        .to_string(),
+        "permguard://acme.com/global/eu-west-1/platform/control-plane/billing/tenants/platform/profile/native/zones/delivery/ledgers/release-pipeline@main"
+    );
+    let data = PermguardId::instance(&scope, Tenant::Platform, Kind::DataPlane, &billing).unwrap();
+    let refused = Reference::ledger_of(&data, Tenant::Platform, "delivery", "main", None)
+        .expect_err("a Data Plane holds no ledger reference");
+    assert_eq!(refused.reason(), Reason::Shape);
+    assert_eq!(
+        Reference::zone_of(&data, Tenant::Platform, "delivery")
+            .unwrap()
+            .identifier(),
+        &data
+    );
+
+    let people = PermguardIdPrefix::for_pool_objects(
+        &scope,
+        Tenant::Platform,
+        &Name::parse("default").unwrap(),
+        ObjectKind::Identity,
+    );
+    assert_eq!(
+        people.as_str(),
+        "permguard://acme.com/global/eu-west-1/platform/identity-pool/default/identity/"
+    );
+    let mario = PermguardId::parse(
+        "permguard://acme.com/global/eu-west-1/platform/identity-pool/default/identity/mario",
+    )
+    .unwrap();
+    assert!(people.covers(&mario));
+    let singleton =
+        PermguardIdPrefix::for_instances(&scope, Tenant::Platform, Kind::AuthorityPlane)
+            .expect_err("nothing lies below a singleton");
+    assert_eq!(singleton.reason(), Reason::CoversNothing);
+
+    // The refusal becomes the client's own: class `validation`, `invalid_argument`.
+    let refusal: permguard::Refusal =
+        PermguardId::parse("permguard://acme.com/global/eu-west-1/control-plane/billing")
+            .expect_err("the form before Permguard IDs")
+            .into();
+    assert_eq!(refusal.code, permguard::Refusal::INVALID_ARGUMENT);
+    assert_eq!(refusal.error_class, permguard::Refusal::VALIDATION);
+
+    assert_eq!(
+        Resource::zone("data", Tenant::Platform, "z1")
             .unwrap()
             .to_string(),
-        "permguard://acme.com/global/eu-west-1/control-plane/billing/tenants/application/profile/native/zones/delivery/ledgers/release-pipeline@main"
+        "plane/data/tenant/platform/profile/native/zone/z1"
     );
-    let data = Identifier::parse("permguard://acme.com/global/eu-west-1/data-plane/billing-dp-01")
-        .unwrap();
-    let zone = Reference::zone_of(data, permguard::Tenant::Application, "delivery").unwrap();
-    assert!(
-        zone.ledger("main", None).is_err(),
-        "a Data Plane holds no ledger reference"
-    );
-    assert_eq!(
-        Resource::zone("data", permguard::Tenant::Application, "z1")
-            .unwrap()
-            .to_string(),
-        "plane/data/tenant/application/profile/native/zone/z1"
-    );
-    assert!(Resource::zone("audit", permguard::Tenant::Application, "z1").is_err());
+    assert!(Resource::zone("audit", Tenant::Platform, "z1").is_err());
     assert_eq!(Kind::DataPlane.port(), Some(7443));
 }
 
@@ -213,12 +397,7 @@ fn sec_048_resources_and_selectors_follow_the_shared_vectors() {
     }
     for entry in vectors["resources"]["refused"].as_array().unwrap() {
         let refused = Resource::parse(text(entry)).expect_err(text(entry));
-        assert_eq!(
-            refused.code,
-            entry["code"].as_str().unwrap(),
-            "{}",
-            text(entry)
-        );
+        assert_eq!(refused.code, field(entry, "code"), "{}", text(entry));
     }
     for entry in vectors["selectors"]["accepted"].as_array().unwrap() {
         let selector =
@@ -262,11 +441,6 @@ fn sec_048_resources_and_selectors_follow_the_shared_vectors() {
     }
     for entry in vectors["selectors"]["refused"].as_array().unwrap() {
         let refused = Selector::parse(text(entry)).expect_err(text(entry));
-        assert_eq!(
-            refused.code,
-            entry["code"].as_str().unwrap(),
-            "{}",
-            text(entry)
-        );
+        assert_eq!(refused.code, field(entry, "code"), "{}", text(entry));
     }
 }

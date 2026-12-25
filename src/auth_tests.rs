@@ -37,13 +37,14 @@ use crate::proto;
 use crate::{Action, Client, ClientOptions, Entity, Error, EvaluateRequest, Refusal};
 
 pub(crate) const DATA_PLANE: &str =
-    "permguard://acme.com/global/eu-west-1/data-plane/billing-dp-01";
-const ORDERS: &str = "permguard://acme.com/global/eu-west-1/application/orders";
-const AUTHORITY: &str = "permguard://acme.com/global/eu-west-1/authority-plane";
+    "permguard://acme.com/global/eu-west-1/platform/data-plane/billing-dp-01";
+const ORDERS: &str =
+    "permguard://acme.com/global/eu-west-1/platform/identity-pool/default/application/orders";
+const AUTHORITY: &str = "permguard://acme.com/global/eu-west-1/platform/authority-plane";
 const ISSUER: &str = "https://ap.acme.com:8443";
-/// `billing`, a workload of the tenant `application`, as an `oidc` source's rules map its JWTs.
+/// `billing`, a workload of the tenant `platform`, as an `oidc` source's rules map its JWTs.
 const BILLING: &str =
-    "permguard://acme.com/global/eu-west-1/authority-plane/tenants/application/workload/billing";
+    "permguard://acme.com/global/eu-west-1/platform/identity-pool/default/workload/billing";
 /// RFC 7523's client assertion type.
 const JWT_BEARER: &str = "urn:ietf:params:oauth:client-assertion-type:jwt-bearer";
 
@@ -338,7 +339,7 @@ async fn platform(State(state): State<Shared<AuthorityState>>) -> Json<Value> {
     }
     Json(json!({
         "version": 1,
-        "platform": "permguard://acme.com/global/eu-west-1/platform-plane",
+        "platform": "permguard://acme.com/global/eu-west-1/platform/platform-plane",
         "org": "acme.com",
         "partition": "global",
         // Required by the contract, of no use to a client, which reads past it, as it reads past
@@ -346,8 +347,8 @@ async fn platform(State(state): State<Shared<AuthorityState>>) -> Json<Value> {
         "infrastructure": { "sources": [{ "name": "acme-ca", "kind": "x509" }] },
         "later": { "a member": "of a later minor version" },
         "authority": { "identifier": AUTHORITY, "url": url, "issuer": ISSUER },
-        "audit": { "identifier": "permguard://acme.com/global/eu-west-1/audit-plane", "peer": "https://a", "url": "https://a", "history": [] },
-        "inventory": { "identifier": "permguard://acme.com/global/eu-west-1/inventory-plane", "peer": "https://i", "url": "https://i", "history": [] },
+        "audit": { "identifier": "permguard://acme.com/global/eu-west-1/platform/audit-plane/default", "peer": "https://a", "url": "https://a", "history": [] },
+        "inventory": { "identifier": "permguard://acme.com/global/eu-west-1/platform/inventory-plane/default", "peer": "https://i", "url": "https://i", "history": [] },
         "digest": "sha256:0"
     }))
 }
@@ -1455,7 +1456,7 @@ async fn a_certificate_sends_a_client_id_only_when_it_names_a_permguard_id() {
         &[],
         &[
             ORDERS,
-            "permguard://acme.com/global/eu-west-1/application/invoices",
+            "permguard://acme.com/global/eu-west-1/platform/identity-pool/default/application/invoices",
         ],
         &rcgen::PKCS_ECDSA_P256_SHA256,
         false,
@@ -1481,7 +1482,7 @@ async fn a_certificate_sends_a_client_id_only_when_it_names_a_permguard_id() {
 async fn a_token_not_asked_for_is_refused_and_an_expired_certificate_asks_none() {
     let lab = Lab::start("checks", ClientAuth::Required).await;
     lab.authority.lock().unwrap().audience =
-        Some("permguard://acme.com/global/eu-west-1/data-plane/billing-dp-02".to_owned());
+        Some("permguard://acme.com/global/eu-west-1/platform/data-plane/billing-dp-02".to_owned());
     let client = lab.client(
         &lab.http,
         lab.certificate(&rcgen::PKCS_ECDSA_P256_SHA256, false),
@@ -1542,7 +1543,7 @@ async fn the_platform_planes_document_is_checked_as_the_specification_asks_a_cli
         ),
         json!({
             "version": 1,
-            "platform": "permguard://other.org/0198f2aa-0000-7000-8000-000000000010/eu-west-1/audit-plane",
+            "platform": "permguard://other.org/0198f2aa-0000-7000-8000-000000000010/eu-west-1/platform/audit-plane/default",
             "org": "acme.com",
             "partition": "global",
             "infrastructure": { "sources": "none" },
@@ -1617,7 +1618,7 @@ async fn the_platform_planes_document_is_checked_as_the_specification_asks_a_cli
             checked(
                 json!("acme.com"),
                 json!("global"),
-                named("permguard://acme.com/global/eu-west-1/audit-plane"),
+                named("permguard://acme.com/global/eu-west-1/platform/audit-plane/default"),
             ),
             "is not the Authority Plane of acme.com/global",
         ),
@@ -1626,7 +1627,7 @@ async fn the_platform_planes_document_is_checked_as_the_specification_asks_a_cli
                 json!("acme.com"),
                 json!("global"),
                 named(
-                    "permguard://acme.com/0198f2aa-0000-7000-8000-000000000010/eu-west-1/authority-plane",
+                    "permguard://acme.com/0198f2aa-0000-7000-8000-000000000010/eu-west-1/platform/authority-plane",
                 ),
             ),
             "is not the Authority Plane of acme.com/global",
@@ -1635,7 +1636,7 @@ async fn the_platform_planes_document_is_checked_as_the_specification_asks_a_cli
             checked(
                 json!("acme.com"),
                 json!("global"),
-                named("permguard://other.org/global/eu-west-1/authority-plane"),
+                named("permguard://other.org/global/eu-west-1/platform/authority-plane"),
             ),
             "is not the Authority Plane of acme.com/global",
         ),
@@ -1741,7 +1742,7 @@ async fn a_refresh_naming_another_authority_plane_sends_nothing_toward_it() {
     );
     let endpoint = crate::endpoint::TokenEndpoint::new(
         Arc::clone(&authority),
-        crate::identifier::Identifier::parse(DATA_PLANE).unwrap(),
+        crate::identifier::PermguardId::parse(DATA_PLANE).unwrap(),
         crate::credential::Binding::Dpop,
         None,
         Some(Arc::new(ProofKey::generate().unwrap())),
@@ -1752,8 +1753,8 @@ async fn a_refresh_naming_another_authority_plane_sends_nothing_toward_it() {
         .unwrap();
     assert_eq!(lab.issued().len(), 1);
     let others = [
-        "permguard://acme.com/global/us-east-1/authority-plane",
-        "permguard://other.org/global/eu-west-1/authority-plane",
+        "permguard://acme.com/global/us-east-1/platform/authority-plane",
+        "permguard://other.org/global/eu-west-1/platform/authority-plane",
     ];
     for (index, identifier) in others.into_iter().enumerate() {
         let (org, partition) = if identifier.contains("other.org") {
@@ -1808,12 +1809,12 @@ async fn a_resource_outside_the_platforms_partition_is_refused() {
     let lab = Lab::start("partition", ClientAuth::Required).await;
     for (resource, org, partition) in [
         (
-            "permguard://acme.com/0198f2aa-0000-7000-8000-000000000010/eu-west-1/data-plane/dp",
+            "permguard://acme.com/0198f2aa-0000-7000-8000-000000000010/eu-west-1/platform/data-plane/dp",
             "acme.com",
             "global",
         ),
         (
-            "permguard://other.org/global/eu-west-1/data-plane/dp",
+            "permguard://other.org/global/eu-west-1/platform/data-plane/dp",
             "acme.com",
             "global",
         ),
@@ -1870,9 +1871,9 @@ fn the_resource_and_the_platform_are_checked_when_the_client_is_built() {
         Client::with_options("https://dp.acme.com:7443", options)
     };
     for resource in [
-        "permguard://acme.com/global/eu-west-1/control-plane/billing",
-        "permguard://acme.com/global/eu-west-1/data-plane/billing-dp-01/tenants/application",
-        "permguard://ACME.com/global/eu-west-1/data-plane/billing-dp-01",
+        "permguard://acme.com/global/eu-west-1/platform/control-plane/billing",
+        "permguard://acme.com/global/eu-west-1/platform/data-plane/billing-dp-01/tenants/platform",
+        "permguard://ACME.com/global/eu-west-1/platform/data-plane/billing-dp-01",
     ] {
         assert!(
             matches!(
@@ -2047,7 +2048,7 @@ async fn a_token_given_with_its_key_goes_with_proofs_of_it_and_is_never_renewed(
         "nothing asked of the Authority Plane"
     );
 
-    let elsewhere = "permguard://acme.com/global/eu-west-1/data-plane/billing-dp-02";
+    let elsewhere = "permguard://acme.com/global/eu-west-1/platform/data-plane/billing-dp-02";
     let refused = refusal(
         client(elsewhere, given(DATA_PLANE, crate::auth::now() + 600))
             .evaluate(&ask())
@@ -2237,7 +2238,7 @@ async fn a_client_expecting_the_identifier_reaches_only_the_plane_it_named() {
         }
         let issued = lab.issued().len();
         for endpoint in [lab.http.clone(), lab.grpc.clone()] {
-            let other = "permguard://acme.com/global/eu-west-1/data-plane/billing-dp-02";
+            let other = "permguard://acme.com/global/eu-west-1/platform/data-plane/billing-dp-02";
             let client = expecting(&lab, &endpoint, other, Arc::clone(&credential));
             let refused = refusal(client.evaluate(&ask()).await.unwrap_err());
             assert_eq!(refused.code, Refusal::IDENTITY_MISMATCH, "{endpoint}");

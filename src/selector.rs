@@ -166,7 +166,7 @@ pub enum Selector {
     Under(Resource),
     /// Every native resource of a tenant on a Control or Data Plane: `…/profile/native/*`.
     Native { plane: String, tenant: Tenant },
-    /// Every tenant but `administration` on a Plane: `plane/<plane>/tenant/*`.
+    /// Every tenant on a Plane, `platform` included: `plane/<plane>/tenant/*`.
     EveryTenant { plane: String },
 }
 
@@ -203,10 +203,7 @@ impl Selector {
                 _ => false,
             },
             Self::EveryTenant { plane } => {
-                resource.plane() == Some(plane)
-                    && resource
-                        .tenant()
-                        .is_some_and(|tenant| *tenant != Tenant::Administration)
+                resource.plane() == Some(plane) && resource.tenant().is_some()
             }
         }
     }

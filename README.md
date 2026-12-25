@@ -24,7 +24,7 @@
 
 Before your code acts, it asks Permguard whether a subject may perform an action on a resource, and Permguard answers from the policies of a ledger.
 This crate is how Rust code asks: one async client for the native, stateless PDP interface `permguard.api.pdp.native.v1`, over HTTP/JSON or gRPC, with the same request and the same answer on both.
-It proves itself with a credential, a certificate, a SPIFFE SVID, a JWT of an issuer, a token given with its key or one of your own, and gets and renews its own tokens; it also reads and writes Permguard's identifiers, references and selectors.
+It proves itself with a credential, a certificate, a SPIFFE SVID, a JWT of an issuer, a token given with its key or one of your own, and gets and renews its own tokens; it also reads and writes Permguard IDs, their prefixes, references and selectors.
 
 <p align="center">
   <img src="https://raw.githubusercontent.com/permguard/sdk-rust/main/assets/readme/flow.png?v=2" alt="How a decision is asked. Your Rust code asks before it acts: who, User alice; does what, read; on what, Document budget-2026. The Permguard Rust SDK, one client with evaluate and evaluate_many, sends it as JSON to an http or https endpoint or over gRPC to a grpc or grpcs endpoint. The Permguard data plane, the PDP of the native v1 interface, decides with the policies of the ledger main-ledger in the zone acme, under the profile gateway, on Cedar, Rego or Dogwood. The answer is a permit, a deny, which is a normal answer, or an Error::Refusal with its class and code." width="820">
@@ -86,7 +86,7 @@ A ledger whose manifest declares other profiles is asked with the profile's name
 | Field                                | What it says                                                            |
 | ------------------------------------ | ----------------------------------------------------------------------- |
 | `EvaluateRequest::new(zone, ledger)` | the ledger whose policies decide, in its zone                           |
-| `tenant`                             | the tenant the zone belongs to; `application` when `None`               |
+| `tenant`                             | the tenant the zone belongs to; `platform` when `None`                  |
 | `profile`                            | the profile of the ledger's manifest that selects the partitions to run |
 | `subject`                            | who asks: a type and an id, with optional `properties`                  |
 | `resource`                           | what is acted on: a type and an id, with optional `properties`          |
@@ -180,7 +180,7 @@ use permguard::{ClientOptions, credential};
 let client = Client::with_options(
     "grpcs://dp-01.billing.acme.internal:7443",
     ClientOptions::default()
-        .with_resource("permguard://acme.com/global/eu-west-1/data-plane/billing-dp-01")
+        .with_resource("permguard://acme.com/global/eu-west-1/platform/data-plane/billing-dp-01")
         .with_credential(credential::from_env()?)
         .with_ca_file("/etc/acme/ca.pem")
         .with_timeout(Duration::from_secs(5)),
@@ -219,7 +219,7 @@ use permguard::{Client, ClientOptions, credential};
 let client = Client::with_options(
     "grpcs://dp-01.billing.acme.internal:7443",
     ClientOptions::default()
-        .with_resource("permguard://acme.com/global/eu-west-1/data-plane/billing-dp-01")
+        .with_resource("permguard://acme.com/global/eu-west-1/platform/data-plane/billing-dp-01")
         .with_credential(credential::from_env()?),
 )?;
 ```
@@ -336,7 +336,7 @@ impl Credential for HandedJwt {
 let client = Client::with_options(
     "https://dp-01.billing.acme.internal:7443",
     ClientOptions::default()
-        .with_resource("permguard://acme.com/global/eu-west-1/data-plane/billing-dp-01")
+        .with_resource("permguard://acme.com/global/eu-west-1/platform/data-plane/billing-dp-01")
         .with_credential(Arc::new(HandedJwt::new("http://127.0.0.1:8080/jwt")?)),
 )?;
 ```
@@ -345,16 +345,29 @@ let client = Client::with_options(
 
 ## Identifiers and selectors
 
-```rust
-use permguard::{Identifier, Reference, Selector, Tenant};
+A Permguard ID is `permguard://{org}/{partition}/{region}/{tenant}/{kind}[/{name}[/{object-kind}/{id}]]`: the tenant is `platform` or an Account ID, 16 decimal digits, and a name is a UUID v7 or a chosen name.
 
-let billing: Identifier = "permguard://acme.com/global/eu-west-1/control-plane/billing".parse()?;
-let ledger = Reference::zone_of(billing, Tenant::Application, "delivery")?.ledger("release-pipeline", Some("main"))?;
-// permguard://acme.com/global/eu-west-1/control-plane/billing/tenants/application/profile/native/zones/delivery/ledgers/release-pipeline@main
-let selector: Selector = "plane/data/tenant/application/profile/native/*".parse()?;
+```rust
+use permguard::{Kind, Name, ObjectKind, PermguardId, PermguardIdPrefix, Reference, Selector, Tenant};
+
+let billing: PermguardId = "permguard://acme.com/global/eu-west-1/platform/control-plane/billing".parse()?;
+let ledger = Reference::ledger_of(&billing, Tenant::Platform, "delivery", "release-pipeline", Some("main"))?;
+// permguard://acme.com/global/eu-west-1/platform/control-plane/billing/tenants/platform/profile/native/zones/delivery/ledgers/release-pipeline@main
+
+let data = PermguardId::instance(billing.scope(), Tenant::Platform, Kind::DataPlane, &Name::parse("billing-dp-01")?)?;
+// permguard://acme.com/global/eu-west-1/platform/data-plane/billing-dp-01, spiffe://acme.com/global/eu-west-1/platform/data-plane/billing-dp-01
+assert_eq!(PermguardId::from_spiffe(&data.to_spiffe())?, data);
+
+let people = PermguardIdPrefix::for_pool_objects(billing.scope(), Tenant::Platform, &Name::parse("default")?, ObjectKind::Identity);
+// permguard://acme.com/global/eu-west-1/platform/identity-pool/default/identity/
+let selector: Selector = "plane/data/tenant/platform/profile/native/*".parse()?;
 ```
 
-`Identifier`, `Prefix`, `Reference`, `Resource` and `Selector` read and write Permguard's canonical form only: any other spelling is refused, `invalid_argument`, or `invalid_selector` for a selector, never normalised.
+`PermguardId`, `PermguardIdPrefix`, `Reference`, `Name`, `Resource` and `Selector` read and write Permguard's canonical form only: any other spelling is refused, `invalid_argument`, or `invalid_selector` for a selector, never normalised.
+A refused text is a `ParseError` whose `reason()` says why, with the token Permguard's crate `permguard-id` names it by; it converts into a `Refusal` of class `validation`.
+`PermguardId::singleton`, `instance`, `identity_pool` and `pool_object` build an identifier from typed parts and refuse what the parser refuses; `to_spiffe` and `from_spiffe` map it to its SPIFFE ID and back.
+Every kind and object kind of the grammar is read, Enterprise's included; Community serves the object kinds `identity`, `workload`, `application` and `identity-source`.
+The client never makes a name: the server that creates a resource does.
 A zone or a ledger of a control or data plane is always under the resource profile `profile/native`: another profile, none, or `profile/*` is refused.
 They follow Permguard's shared vectors, in [tests/vectors](tests/vectors).
 

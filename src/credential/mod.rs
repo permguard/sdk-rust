@@ -43,7 +43,7 @@ pub(crate) use self::secret::{read_secret, secret_file_refusal};
 pub use crate::dpop::ProofKey;
 pub use crate::endpoint::TokenEndpoint;
 use crate::error::{Error, Refusal};
-use crate::identifier::Identifier;
+use crate::identifier::PermguardId;
 use crate::spiffe::WorkloadApi;
 
 /// The variable naming a certificate's file, the credential with its key.
@@ -93,13 +93,13 @@ pub enum Binding {
 /// What the client asks its credential for: a token toward one Plane, bound one way.
 #[derive(Debug)]
 pub struct TokenRequest {
-    resource: Identifier,
+    resource: PermguardId,
     binding: Binding,
     endpoint: TokenEndpoint,
 }
 
 impl TokenRequest {
-    pub(crate) fn new(resource: Identifier, binding: Binding, endpoint: TokenEndpoint) -> Self {
+    pub(crate) fn new(resource: PermguardId, binding: Binding, endpoint: TokenEndpoint) -> Self {
         Self {
             resource,
             binding,
@@ -108,7 +108,7 @@ impl TokenRequest {
     }
 
     /// The Plane the token is for, the identifier the caller named: its `aud`.
-    pub fn resource(&self) -> &Identifier {
+    pub fn resource(&self) -> &PermguardId {
         &self.resource
     }
 

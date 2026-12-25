@@ -5,8 +5,8 @@
 //! [`credential`], a certificate and its key, an SVID of the SPIFFE Workload API, a JWT of an
 //! `oidc` Identity Source, a token given with its key, or one of the application's own, the client
 //! asks its own tokens for the Data Plane it names and renews them before they expire. It also
-//! reads and writes Permguard's identifiers, references, resources and selectors in their
-//! canonical, native form.
+//! reads and writes Permguard IDs, their prefixes, references, resources and selectors in their
+//! canonical, native form ([`identifier`]).
 
 mod auth;
 mod client;
@@ -14,7 +14,7 @@ pub mod credential;
 mod dpop;
 mod endpoint;
 mod error;
-mod identifier;
+pub mod identifier;
 mod mapper;
 mod model;
 mod selector;
@@ -31,7 +31,8 @@ pub use client::{Client, ClientOptions};
 pub use endpoint::PLATFORM_ENDPOINT;
 pub use error::{Error, Refusal};
 pub use identifier::{
-    Identifier, Kind, MAX_BYTES, Naming, Partition, Prefix, Principal, Reference, Tenant,
+    AccountId, Kind, MAX_BYTES, Name, Naming, ObjectKind, Org, ParseError, Partition, PermguardId,
+    PermguardIdPrefix, Reference, Scope, Segment, Tenant,
 };
 pub use model::{
     Action, Attestation, Configuration, Decision, DecisionContext, Endpoints, Entity,

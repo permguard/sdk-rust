@@ -21,6 +21,7 @@ use super::{BoxFuture, Credential, Token, TokenRequest};
 use crate::auth::now;
 use crate::dpop::{ProofKey, sha256_base64url};
 use crate::error::Error;
+use crate::identifier::{SCHEME, SPIFFE_SCHEME};
 use crate::spiffe::WorkloadApi;
 
 /// A certificate with its key and chain: the client certificate a connection shows, and what a
@@ -143,7 +144,7 @@ fn client_id_of(uris: &[&str]) -> Result<Option<String>, String> {
     let named: Vec<&str> = uris
         .iter()
         .copied()
-        .filter(|uri| uri.starts_with(crate::identifier::SCHEME))
+        .filter(|uri| uri.starts_with(SCHEME))
         .collect();
     match (named.as_slice(), uris) {
         ([one], _) => Ok(Some((*one).to_owned())),
@@ -155,9 +156,6 @@ fn client_id_of(uris: &[&str]) -> Result<Option<String>, String> {
         )),
     }
 }
-
-/// The scheme of a SPIFFE ID.
-const SPIFFE_SCHEME: &str = "spiffe://";
 
 /// The URI SANs of a certificate.
 pub(crate) fn uri_sans<'a>(certificate: &'a X509Certificate<'_>) -> Vec<&'a str> {

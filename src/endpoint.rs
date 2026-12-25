@@ -41,7 +41,7 @@ use tokio::sync::Mutex;
 use crate::auth::now;
 use crate::credential::{Binding, Certificate, ProofKey, Token, TokenType, compact_jws};
 use crate::error::{Error, Refusal};
-use crate::identifier::{Identifier, Kind};
+use crate::identifier::{Kind, PermguardId};
 use crate::tls::Roots;
 
 /// The Platform Plane's discovery document.
@@ -59,7 +59,7 @@ pub const PLATFORM_ENDPOINT: &str = "PERMGUARD_PLATFORM_ENDPOINT";
 /// where it answers, and the `iss` of its tokens.
 #[derive(Clone)]
 struct AuthorityPlane {
-    identifier: Identifier,
+    identifier: PermguardId,
     org: String,
     partition: String,
     url: String,
@@ -189,11 +189,11 @@ impl Authority {
         if document.org.is_empty() || document.partition.is_empty() {
             return Err(wrong("the document names no org or partition".to_owned()));
         }
-        let identifier = Identifier::parse(&document.authority.identifier)
-            .map_err(|refusal| wrong(refusal.message))?;
+        let identifier = PermguardId::parse(&document.authority.identifier)
+            .map_err(|error| wrong(error.to_string()))?;
+        // An Authority Plane is a singleton: its identifier takes no name.
         if identifier.kind() != Kind::AuthorityPlane
-            || identifier.name().is_some()
-            || identifier.org() != document.org
+            || identifier.org().as_str() != document.org
             || identifier.partition().to_string() != document.partition
         {
             return Err(wrong(format!(
@@ -237,7 +237,7 @@ impl Authority {
 #[derive(Clone)]
 pub struct TokenEndpoint {
     authority: Arc<Authority>,
-    resource: Identifier,
+    resource: PermguardId,
     binding: Binding,
     certificate: Option<Arc<Certificate>>,
     proof_key: Option<Arc<ProofKey>>,
@@ -258,7 +258,7 @@ impl std::fmt::Debug for TokenEndpoint {
 impl TokenEndpoint {
     pub(crate) fn new(
         authority: Arc<Authority>,
-        resource: Identifier,
+        resource: PermguardId,
         binding: Binding,
         certificate: Option<Arc<Certificate>>,
         proof_key: Option<Arc<ProofKey>>,
@@ -326,7 +326,7 @@ impl TokenEndpoint {
         let now = now();
         let plane = authority.authority(&mut state, now).await?;
         // Planes work together only inside one partition: no credential goes toward another's.
-        if self.resource.org() != plane.org
+        if self.resource.org().as_str() != plane.org
             || self.resource.partition().to_string() != plane.partition
         {
             return Err(Error::Refusal(Refusal::usage(format!(

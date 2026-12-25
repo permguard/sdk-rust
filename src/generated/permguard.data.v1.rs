@@ -132,8 +132,8 @@ pub struct EvaluateRequest {
     /// unsigned.
     #[prost(string, optional, tag = "14")]
     pub request_nonce: ::core::option::Option<::prost::alloc::string::String>,
-    /// The tenant the zone belongs to: `administration`, `application` or a UUID
-    /// in lower case; `application` when empty. The zone and the ledger are
+    /// The tenant the zone belongs to: `platform` or an Account ID, 16 decimal
+    /// digits; `platform` when empty. The zone and the ledger are
     /// looked for among that tenant's alone: one of another tenant is, to this
     /// request, one the plane does not serve.
     #[prost(string, tag = "15")]
@@ -319,8 +319,8 @@ pub struct EventStore {
     /// profile of this interface's type.
     #[prost(string, tag = "3")]
     pub profile: ::prost::alloc::string::String,
-    /// The tenant the zone belongs to: `administration`, `application` or a UUID
-    /// in lower case; `application` when empty. The zone and the ledger are
+    /// The tenant the zone belongs to: `platform` or an Account ID, 16 decimal
+    /// digits; `platform` when empty. The zone and the ledger are
     /// looked for among that tenant's alone: one of another tenant is, to this
     /// submission, one the plane does not serve.
     #[prost(string, tag = "4")]

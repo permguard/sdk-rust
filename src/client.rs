@@ -92,7 +92,7 @@ impl ClientOptions {
     }
 
     /// Names the Data Plane the endpoint reaches by its identifier,
-    /// `permguard://{org}/{partition}/{region}/data-plane/{name}`: the destination every token is
+    /// `permguard://{org}/{partition}/{region}/{tenant}/data-plane/{name}`: the destination every token is
     /// asked for. The client never takes it from what the server says.
     #[must_use]
     pub fn with_resource(mut self, resource: impl Into<String>) -> Self {

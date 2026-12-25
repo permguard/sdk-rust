@@ -28,7 +28,7 @@ use crate::credential::{
 };
 use crate::endpoint::{Authority, PLATFORM_ENDPOINT};
 use crate::error::{Error, Refusal};
-use crate::identifier::{Identifier, Kind};
+use crate::identifier::{Kind, PermguardId};
 use crate::tls::{Listener, Roots};
 
 /// A token held, and how long before its end it is asked again: a third of its lifetime.
@@ -54,7 +54,7 @@ type HeldKey = (Binding, Option<String>, Option<String>);
 /// What a client's credential sends, toward one Plane.
 pub(crate) struct Auth {
     credential: Arc<dyn Credential>,
-    resource: Identifier,
+    resource: PermguardId,
     authority: Arc<Authority>,
     /// By binding, the certificate shown and the thumbprint of the key it is bound to, so a
     /// certificate or a proof key that changes never meets a token of the one before.
@@ -127,8 +127,8 @@ impl Auth {
         roots: Roots,
         timeout: Duration,
     ) -> Result<Self, Error> {
-        let resource = Identifier::parse(resource)
-            .map_err(|refusal| Error::InvalidOption(format!("resource: {}", refusal.message)))?;
+        let resource = PermguardId::parse(resource)
+            .map_err(|error| Error::InvalidOption(format!("resource: {error}")))?;
         if resource.kind() != Kind::DataPlane {
             return Err(Error::InvalidOption(format!(
                 "resource: {resource} is a {}, and decisions are a Data Plane's",
