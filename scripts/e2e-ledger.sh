@@ -30,7 +30,7 @@ platform="https://localhost:$((11443 + offset))"
 control="https://localhost:$((6443 + offset))"
 data="https://localhost:$((7443 + offset))"
 authority="https://localhost:$((8443 + offset))"
-identifiers="permguard://localhost/global/local"
+identifiers="permguard://cluster.local/global/default"
 export HOME="$work/home"
 mkdir -p "$HOME"
 
