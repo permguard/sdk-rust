@@ -30,7 +30,7 @@ platform="https://localhost:$((11443 + offset))"
 control="https://localhost:$((6443 + offset))"
 data="https://localhost:$((7443 + offset))"
 authority="https://localhost:$((8443 + offset))"
-identifiers="permguard://cluster.local/global/default"
+identifiers="permguard://cluster.local/global/local-region/platform"
 export HOME="$work/home"
 mkdir -p "$HOME"
 
@@ -55,10 +55,10 @@ as() {
     --platform-anchor "$tls/ca.pem" --tls-ca-file "$tls/ca.pem" \
     --credential-cert "$tls/$who.pem" --credential-key "$tls/$who.key" "$@" < /dev/null
 }
-on_control=(--control-plane "$identifiers/control-plane/local" --control-endpoint "$control")
+on_control=(--control-plane "$identifiers/control-plane/default" --control-endpoint "$control")
 
-as administrator authority identities permissions attach administrator --tenant administration \
-  --resource "$identifiers/control-plane/local" --permission 'zone-manager@plane/control/*' > /dev/null
+as administrator authority identities permissions attach administrator \
+  --resource "$identifiers/control-plane/default" --permission 'zone-manager@plane/control/*' > /dev/null
 as administrator "${on_control[@]}" zones create e2e > /dev/null
 as developer "${on_control[@]}" ledgers create policies --zone e2e > /dev/null
 
@@ -74,15 +74,15 @@ permit (
     resource
 );
 CEDAR
-as developer -w "$workspace" remote add origin "$identifiers/control-plane/local" --url "$control" > /dev/null
-ledger="origin/tenants/application/profile/native/zones/e2e/ledgers/policies"
+as developer -w "$workspace" remote add origin "$identifiers/control-plane/default" --url "$control" > /dev/null
+ledger="origin/tenants/platform/profile/native/zones/e2e/ledgers/policies"
 identity="$(as developer -w "$workspace" checkout "$ledger" 2>&1 | grep -o 'sha256:[0-9a-f]*' | head -1 || true)"
 as developer -w "$workspace" --accept-identity "$identity" checkout "$ledger" > /dev/null
 as developer -w "$workspace" apply -m "e2e policies" > /dev/null
 
 # Served once the Data Plane mirrored the ledger.
 for _ in $(seq 1 120); do
-  if as developer --data-plane "$identifiers/data-plane/local" --data-endpoint "$data" -w "$workspace" \
+  if as developer --data-plane "$identifiers/data-plane/default" --data-endpoint "$data" -w "$workspace" \
     check --zone e2e --ledger policies --subject User:alice --action read --resource Document:d > /dev/null 2>&1; then
     break
   fi
@@ -92,7 +92,7 @@ done
 cat <<VARS
 E2E_HTTP=$data
 E2E_GRPC=grpcs://localhost:$((7443 + offset))
-E2E_RESOURCE=$identifiers/data-plane/local
+E2E_RESOURCE=$identifiers/data-plane/default
 E2E_PLATFORM=$platform
 E2E_TLS=$tls
 E2E_LISTENER=$mode
