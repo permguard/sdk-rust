@@ -345,6 +345,84 @@ fn every_generated_uuid_v7_is_a_name_kept_as_written() {
     }
 }
 
+/// WP-11: every accepted reference is built again from its vector's parts, so no valid reference is
+/// refused; a part that would read back as another part is refused `invalid_argument`,
+/// `catalog_name` for a zone or a ledger and `ref_name` for a ref, never read as the part it names.
+#[test]
+fn a_reference_is_built_from_its_parts_and_no_part_carries_another() {
+    let vectors = vectors("identifiers.json");
+    for entry in entries(&vectors, "references", "accepted") {
+        let plane = PermguardId::parse(field(entry, "identifier")).unwrap();
+        let tenant = Tenant::parse(field(entry, "tenant")).unwrap();
+        let built = match (part(entry, "zone"), part(entry, "ledger")) {
+            (None, _) => Reference::tenant_of(&plane, tenant),
+            (Some(zone), None) => Reference::zone_of(&plane, tenant, &zone),
+            (Some(zone), Some(ledger)) => Reference::ledger_of(
+                &plane,
+                tenant,
+                &zone,
+                &ledger,
+                part(entry, "ref").as_deref(),
+            ),
+        }
+        .unwrap_or_else(|error| panic!("{entry}: {error}"));
+        assert_eq!(built.to_string(), text(entry));
+        assert_eq!(Reference::parse(text(entry)).as_ref(), Ok(&built));
+    }
+    let billing =
+        PermguardId::parse("permguard://acme.com/global/eu-west-1/platform/control-plane/billing")
+            .unwrap();
+    let cases = [
+        (
+            "a zone that names a ledger",
+            Reference::zone_of(&billing, Tenant::Platform, "delivery/ledgers/x"),
+            Reason::CatalogName,
+        ),
+        (
+            "a zone that names a ledger of a valid name",
+            Reference::zone_of(
+                &billing,
+                Tenant::Platform,
+                "delivery/ledgers/release-pipeline",
+            ),
+            Reason::CatalogName,
+        ),
+        (
+            "a ledger that names a ref",
+            Reference::ledger_of(&billing, Tenant::Platform, "delivery", "x@main", None),
+            Reason::CatalogName,
+        ),
+        (
+            "a ledger of a valid name that names a ref",
+            Reference::ledger_of(
+                &billing,
+                Tenant::Platform,
+                "delivery",
+                "release-pipeline@main",
+                None,
+            ),
+            Reason::CatalogName,
+        ),
+        (
+            "a ref carrying a trailing `/`",
+            Reference::ledger_of(
+                &billing,
+                Tenant::Platform,
+                "delivery",
+                "release-pipeline",
+                Some("main/"),
+            ),
+            Reason::RefName,
+        ),
+    ];
+    for (why, built, reason) in cases {
+        let error = built.expect_err(why);
+        assert_eq!(error.code(), "invalid_argument", "{why}");
+        assert_eq!(error.expected(), Expected::Reference, "{why}");
+        assert_eq!(error.reason(), reason, "{why}");
+    }
+}
+
 #[test]
 fn references_and_prefixes_are_built_from_typed_parts() {
     let scope = Scope::new(

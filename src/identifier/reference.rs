@@ -45,15 +45,22 @@ impl Reference {
         Self::parse(&format!("{plane}/{TENANTS}/{tenant}"))
     }
 
-    /// The zone `zone` of `tenant`, on the Control or Data Plane `plane`, in the native form.
+    /// The zone `zone` of `tenant`, on the Control or Data Plane `plane`, in the native form; a
+    /// zone that would read back as more parts, such as `delivery/ledgers/main`, is refused
+    /// [`Reason::CatalogName`].
     pub fn zone_of(plane: &PermguardId, tenant: Tenant, zone: &str) -> Result<Self, ParseError> {
-        Self::parse(&format!(
-            "{plane}/{TENANTS}/{tenant}/profile/{NATIVE}/zones/{zone}"
-        ))
+        Self::built(
+            format!("{plane}/{TENANTS}/{tenant}/profile/{NATIVE}/zones/{zone}"),
+            Some(zone),
+            None,
+            None,
+        )
     }
 
     /// The ledger `ledger` of the zone `zone` of `tenant`, on the Control Plane `plane`, at
-    /// `ref_name` when given.
+    /// `ref_name` when given; a part that would read back as another part is refused,
+    /// [`Reason::CatalogName`] for a zone or a ledger, such as a ledger `main@v1`, and
+    /// [`Reason::RefName`] for a ref.
     pub fn ledger_of(
         plane: &PermguardId,
         tenant: Tenant,
@@ -62,9 +69,35 @@ impl Reference {
         ref_name: Option<&str>,
     ) -> Result<Self, ParseError> {
         let at = ref_name.map(|name| format!("@{name}")).unwrap_or_default();
-        Self::parse(&format!(
-            "{plane}/{TENANTS}/{tenant}/profile/{NATIVE}/zones/{zone}/ledgers/{ledger}{at}"
-        ))
+        Self::built(
+            format!(
+                "{plane}/{TENANTS}/{tenant}/profile/{NATIVE}/zones/{zone}/ledgers/{ledger}{at}"
+            ),
+            Some(zone),
+            Some(ledger),
+            ref_name,
+        )
+    }
+
+    /// The reference `text` writes, its parts read back as given: a part holding `/` or `@` could
+    /// be read as another part, so a difference is refused, [`Reason::CatalogName`] for a zone or
+    /// a ledger and [`Reason::RefName`] for a ref, the reasons [`Reference::parse`] gives a part
+    /// that is not one.
+    fn built(
+        text: String,
+        zone: Option<&str>,
+        ledger: Option<&str>,
+        ref_name: Option<&str>,
+    ) -> Result<Self, ParseError> {
+        let reference = Self::parse(&text)?;
+        let reason = if reference.zone() != zone || reference.ledger() != ledger {
+            Reason::CatalogName
+        } else if reference.ref_name() != ref_name {
+            Reason::RefName
+        } else {
+            return Ok(reference);
+        };
+        Err(ParseError::new(Expected::Reference, &text, reason))
     }
 
     /// The reference whose Plane is `plane` and whose text after it is `below`, `/` first.

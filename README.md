@@ -372,6 +372,7 @@ A refused text is a `ParseError` whose `reason()` says why, with the token Permg
 `PermguardIdPrefix::for_scope`, `for_tenant`, `for_instances`, `for_pool` and `for_pool_objects` build a prefix from the same typed parts, so a prefix is never written by hand; `for_instances` refuses a singleton's kind, below which nothing lies, `covers_nothing`, and a kind only `platform` has under an Account ID, `platform_kind`.
 A prefix's `region`, `tenant`, `kind`, `pool` and `object_kind` are `None` where it stops before them.
 `Reference::tenant_of`, `zone_of` and `ledger_of` build a reference from its Plane's identifier and a typed tenant, and refuse what the parser refuses, a ledger on a Data Plane among them.
+Each part reads back as given, or is refused: a zone `delivery/ledgers/main` or a ledger `main@v1` is refused `catalog_name`, never read as a zone and a ledger, or a ledger and a ref.
 Every kind and object kind of the grammar is read, Enterprise's included; Community serves the object kinds `identity`, `workload`, `application` and `identity-source`.
 The client never makes a name: the server that creates a resource does.
 A zone or a ledger of a control or data plane is always under the resource profile `profile/native`: another profile, none, or `profile/*` is refused.
