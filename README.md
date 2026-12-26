@@ -360,12 +360,18 @@ assert_eq!(PermguardId::from_spiffe(&data.to_spiffe())?, data);
 
 let people = PermguardIdPrefix::for_pool_objects(billing.scope(), Tenant::Platform, &Name::parse("default")?, ObjectKind::Identity);
 // permguard://acme.com/global/eu-west-1/platform/identity-pool/default/identity/
+let control_planes = PermguardIdPrefix::for_instances(billing.scope(), Tenant::Platform, Kind::ControlPlane)?;
+// permguard://acme.com/global/eu-west-1/platform/control-plane/
+assert!(control_planes.covers(&billing));
 let selector: Selector = "plane/data/tenant/platform/profile/native/*".parse()?;
 ```
 
 `PermguardId`, `PermguardIdPrefix`, `Reference`, `Name`, `Resource` and `Selector` read and write Permguard's canonical form only: any other spelling is refused, `invalid_argument`, or `invalid_selector` for a selector, never normalised.
 A refused text is a `ParseError` whose `reason()` says why, with the token Permguard's crate `permguard-id` names it by; it converts into a `Refusal` of class `validation`.
 `PermguardId::singleton`, `instance`, `identity_pool` and `pool_object` build an identifier from typed parts and refuse what the parser refuses; `to_spiffe` and `from_spiffe` map it to its SPIFFE ID and back.
+`PermguardIdPrefix::for_scope`, `for_tenant`, `for_instances`, `for_pool` and `for_pool_objects` build a prefix from the same typed parts, so a prefix is never written by hand; `for_instances` refuses a singleton's kind, below which nothing lies, `covers_nothing`, and a kind only `platform` has under an Account ID, `platform_kind`.
+A prefix's `region`, `tenant`, `kind`, `pool` and `object_kind` are `None` where it stops before them.
+`Reference::tenant_of`, `zone_of` and `ledger_of` build a reference from its Plane's identifier and a typed tenant, and refuse what the parser refuses, a ledger on a Data Plane among them.
 Every kind and object kind of the grammar is read, Enterprise's included; Community serves the object kinds `identity`, `workload`, `application` and `identity-source`.
 The client never makes a name: the server that creates a resource does.
 A zone or a ledger of a control or data plane is always under the resource profile `profile/native`: another profile, none, or `profile/*` is refused.

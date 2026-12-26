@@ -6,8 +6,9 @@
 //! (`scripts/check-contract.sh` checks them): every accepted name, identifier, prefix and reference
 //! reads as its parts and writes back unchanged, every refused one is refused `invalid_argument`
 //! for the reason the vector names, a text of one form is refused as the others, every
-//! identifier's SPIFFE ID maps both ways, every construction makes what the parser reads, and
-//! prefixes and selectors cover exactly what the vectors say.
+//! identifier's SPIFFE ID maps both ways, every construction and prefix construction makes what
+//! the parser reads, every generated UUID v7 is a name kept as written, and prefixes and selectors
+//! cover exactly what the vectors say.
 
 use permguard::identifier::{Expected, Reason};
 use permguard::{
@@ -278,6 +279,69 @@ fn a_constructor_makes_what_the_parser_reads_and_refuses_what_it_refuses() {
         assert_eq!(error.code(), field(entry, "code"), "{entry}");
         assert_eq!(error.reason().as_str(), field(entry, "reason"), "{entry}");
         assert_eq!(error.expected(), Expected::Identifier, "{entry}");
+    }
+}
+
+/// What the prefix constructor a prefix construction vector names makes of its parts.
+fn construct_prefix(entry: &Value, scope: &Scope) -> Result<PermguardIdPrefix, ParseError> {
+    let tenant = || Tenant::parse(field(entry, "tenant")).unwrap();
+    let pool = || Name::parse(field(entry, "pool")).unwrap();
+    match field(entry, "constructor") {
+        "for_scope" => Ok(PermguardIdPrefix::for_scope(scope)),
+        "for_tenant" => Ok(PermguardIdPrefix::for_tenant(scope, tenant())),
+        "for_instances" => PermguardIdPrefix::for_instances(
+            scope,
+            tenant(),
+            Kind::parse(field(entry, "kind")).unwrap(),
+        ),
+        "for_pool" => Ok(PermguardIdPrefix::for_pool(scope, tenant(), &pool())),
+        "for_pool_objects" => Ok(PermguardIdPrefix::for_pool_objects(
+            scope,
+            tenant(),
+            &pool(),
+            ObjectKind::parse(field(entry, "object_kind")).unwrap(),
+        )),
+        other => panic!("{other} is no prefix constructor"),
+    }
+}
+
+/// WP-11: a prefix constructor makes exactly the text of its vector, a prefix the parser reads as
+/// the same, and `for_instances` refuses a singleton's kind and a kind only `platform` has under
+/// an Account ID, `invalid_argument`, for the reason the vector names.
+#[test]
+fn a_prefix_constructor_makes_what_the_parser_reads_and_refuses_what_it_refuses() {
+    let vectors = vectors("identifiers.json");
+    let scope = &vectors["prefix_construction"]["scope"];
+    let scope = Scope::new(
+        Org::parse(field(scope, "org")).unwrap(),
+        Partition::parse(field(scope, "partition")).unwrap(),
+        Segment::parse(field(scope, "region")).unwrap(),
+    );
+    for entry in entries(&vectors, "prefix_construction", "accepted") {
+        let made =
+            construct_prefix(entry, &scope).unwrap_or_else(|error| panic!("{entry}: {error}"));
+        assert_eq!(made.as_str(), text(entry), "{entry}");
+        assert_eq!(PermguardIdPrefix::parse(text(entry)).as_ref(), Ok(&made));
+    }
+    for entry in entries(&vectors, "prefix_construction", "refused") {
+        let error = construct_prefix(entry, &scope).expect_err(&entry.to_string());
+        assert_eq!(error.code(), field(entry, "code"), "{entry}");
+        assert_eq!(error.reason().as_str(), field(entry, "reason"), "{entry}");
+        assert_eq!(error.expected(), Expected::Prefix, "{entry}");
+    }
+}
+
+/// WP-11: a client never generates a name, the server that creates the resource does (D-020); every
+/// UUID v7 the vectors lay out is a name this SDK reads as a UUID and keeps as written.
+#[test]
+fn every_generated_uuid_v7_is_a_name_kept_as_written() {
+    let vectors = vectors("identifiers.json");
+    let cases = vectors["uuid_v7"].as_array().unwrap();
+    assert!(!cases.is_empty(), "uuid_v7 holds vectors");
+    for case in cases {
+        let name = Name::parse(text(case)).unwrap_or_else(|error| panic!("{case}: {error}"));
+        assert!(name.is_uuid(), "{case}");
+        assert_eq!(name.as_str(), text(case), "{case}");
     }
 }
 
